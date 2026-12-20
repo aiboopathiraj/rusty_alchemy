@@ -15,12 +15,16 @@ use crate::value::SqlValue;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
     Integer,
+    SmallInteger,
     BigInteger,
     String(Option<usize>),
     Text,
     Float,
+    Numeric,
     Boolean,
     DateTime,
+    Date,
+    Uuid,
     Json,
     Blob,
 }
@@ -28,9 +32,17 @@ pub enum DataType {
 impl DataType {
     pub fn to_sqlite_sql(&self) -> &'static str {
         match self {
-            DataType::Integer | DataType::BigInteger | DataType::Boolean => "INTEGER",
-            DataType::Float => "REAL",
-            DataType::String(_) | DataType::Text | DataType::DateTime | DataType::Json => "TEXT",
+            DataType::Integer
+            | DataType::SmallInteger
+            | DataType::BigInteger
+            | DataType::Boolean => "INTEGER",
+            DataType::Float | DataType::Numeric => "REAL",
+            DataType::String(_)
+            | DataType::Text
+            | DataType::DateTime
+            | DataType::Date
+            | DataType::Uuid
+            | DataType::Json => "TEXT",
             DataType::Blob => "BLOB",
         }
     }
@@ -38,12 +50,16 @@ impl DataType {
     pub fn from_name(name: &str, length: Option<usize>) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "integer" | "int" => Some(DataType::Integer),
+            "smallinteger" | "smallint" => Some(DataType::SmallInteger),
             "biginteger" | "bigint" => Some(DataType::BigInteger),
             "string" | "varchar" | "str" => Some(DataType::String(length)),
             "text" => Some(DataType::Text),
             "float" | "real" | "double" => Some(DataType::Float),
+            "numeric" | "decimal" => Some(DataType::Numeric),
             "boolean" | "bool" => Some(DataType::Boolean),
-            "datetime" | "timestamp" | "date" => Some(DataType::DateTime),
+            "datetime" | "timestamp" => Some(DataType::DateTime),
+            "date" => Some(DataType::Date),
+            "uuid" => Some(DataType::Uuid),
             "json" => Some(DataType::Json),
             "blob" | "largebinary" | "bytes" => Some(DataType::Blob),
             _ => None,
@@ -72,12 +88,16 @@ impl PySqlType {
     pub fn name(&self) -> &'static str {
         match self.kind {
             DataType::Integer => "Integer",
+            DataType::SmallInteger => "SmallInteger",
             DataType::BigInteger => "BigInteger",
             DataType::String(_) => "String",
             DataType::Text => "Text",
             DataType::Float => "Float",
+            DataType::Numeric => "Numeric",
             DataType::Boolean => "Boolean",
             DataType::DateTime => "DateTime",
+            DataType::Date => "Date",
+            DataType::Uuid => "Uuid",
             DataType::Json => "JSON",
             DataType::Blob => "LargeBinary",
         }
@@ -518,6 +538,7 @@ impl ColumnCollectionIter {
 pub struct TableDef {
     pub name: String,
     pub columns: Vec<Column>,
+    pub indexes: Vec<Index>,
 }
 
 #[pyclass(name = "Table", module = "rusty_alchemy._core")]
@@ -551,8 +572,13 @@ impl Table {
         columns: &Bound<'_, pyo3::types::PyTuple>,
     ) -> PyResult<Self> {
         let mut cols = Vec::with_capacity(columns.len());
+        let mut indexes = Vec::new();
         let mut seen = HashSet::new();
         for item in columns.iter() {
+            if let Ok(idx) = item.extract::<PyRef<'_, Index>>() {
+                indexes.push(idx.clone());
+                continue;
+            }
             let col = item.extract::<PyRef<'_, Column>>()?.clone();
             let col_name = col.name();
             if !seen.insert(col_name.clone()) {
@@ -567,6 +593,7 @@ impl Table {
         let inner = Arc::new(TableDef {
             name: name.to_string(),
             columns: cols,
+            indexes,
         });
         for col in &inner.columns {
             col.bind_table(name, Arc::downgrade(&inner));
@@ -616,6 +643,65 @@ impl Table {
     pub fn __repr__(&self) -> String {
         let names: Vec<String> = self.inner.columns.iter().map(|c| c.name()).collect();
         format!("Table('{}', [{}])", self.inner.name, names.join(", "))
+    }
+}
+
+#[pyclass(name = "Index", module = "rusty_alchemy._core")]
+#[derive(Clone, Debug)]
+pub struct Index {
+    #[pyo3(get)]
+    pub name: String,
+    pub columns: Vec<Column>,
+    #[pyo3(get)]
+    pub unique: bool,
+}
+
+#[pymethods]
+impl Index {
+    #[new]
+    #[pyo3(signature = (name, *columns, unique=false))]
+    pub fn new(
+        name: &str,
+        columns: &Bound<'_, pyo3::types::PyTuple>,
+        unique: bool,
+    ) -> PyResult<Self> {
+        let mut cols = Vec::with_capacity(columns.len());
+        for item in columns.iter() {
+            let col = item.extract::<PyRef<'_, Column>>()?.clone();
+            cols.push(col);
+        }
+        if cols.is_empty() {
+            return Err(RustyAlchemyError::Argument(
+                "Index requires at least one Column".to_string(),
+            )
+            .into());
+        }
+        Ok(Self {
+            name: name.to_string(),
+            columns: cols,
+            unique,
+        })
+    }
+
+    #[pyo3(signature = (bind, *, checkfirst=true))]
+    pub fn create(
+        &self,
+        py: Python<'_>,
+        bind: &Bound<'_, PyAny>,
+        checkfirst: bool,
+    ) -> PyResult<()> {
+        let sql = ddl::compile_create_index(self, checkfirst)?;
+        exec_ddl_statements(py, bind, &[sql])
+    }
+
+    #[pyo3(signature = (bind, *, checkfirst=true))]
+    pub fn drop(&self, py: Python<'_>, bind: &Bound<'_, PyAny>, checkfirst: bool) -> PyResult<()> {
+        let sql = ddl::compile_drop_index(self, checkfirst);
+        exec_ddl_statements(py, bind, &[sql])
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!("Index('{}', unique={})", self.name, self.unique)
     }
 }
 

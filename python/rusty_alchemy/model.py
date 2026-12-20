@@ -4,6 +4,7 @@ import datetime
 import re
 import sys
 import typing
+import uuid
 import weakref
 from typing import Any, Generic, TypeVar, Union, get_args, get_origin
 
@@ -12,12 +13,14 @@ from rusty_alchemy.exc import ArgumentError, OperationalError
 from rusty_alchemy.types import (
     JSON,
     Boolean,
+    Date,
     DateTime,
     Float,
     Integer,
     LargeBinary,
     String,
     TypeEngine,
+    Uuid,
 )
 
 T = TypeVar("T")
@@ -310,6 +313,8 @@ def _unwrap_annotation(ann: Any) -> tuple[Any, bool, bool, str | None]:
             "datetime.datetime": datetime.datetime,
             "date": datetime.date,
             "datetime.date": datetime.date,
+            "UUID": uuid.UUID,
+            "uuid.UUID": uuid.UUID,
         }
         if clean in builtin_map:
             return builtin_map[clean], nullable, False, None
@@ -375,8 +380,12 @@ def _python_type_to_sql(py_type: Any) -> Any:
         return Boolean
     if py_type is bytes:
         return LargeBinary
-    if py_type in (datetime.datetime, datetime.date):
+    if py_type is datetime.datetime:
         return DateTime
+    if py_type is datetime.date:
+        return Date
+    if py_type is uuid.UUID:
+        return Uuid
     if py_type in (dict, list) or get_origin(py_type) in (dict, list):
         return JSON
     return String
@@ -452,6 +461,8 @@ class ModelMeta(type):
         bool_cols: list[bool] = []
         json_cols: list[bool] = []
         datetime_cols: list[bool] = []
+        date_cols: list[bool] = []
+        uuid_cols: list[bool] = []
         relationships: dict[str, RelationshipAttr] = {}
         pk_col: str | None = None
 
@@ -526,11 +537,16 @@ class ModelMeta(type):
             bool_cols.append(type_name == "Boolean")
             json_cols.append(type_name == "JSON")
             datetime_cols.append(type_name == "DateTime" and py_type is datetime.datetime)
+            date_cols.append(type_name == "Date" or (type_name == "DateTime" and py_type is datetime.date))
+            uuid_cols.append(type_name == "Uuid" or py_type is uuid.UUID)
 
             if fi.default_factory is not None:
                 defaults[attr_name] = (True, fi.default_factory)
             elif fi.default is not _MISSING:
-                defaults[attr_name] = (False, fi.default)
+                if callable(fi.default):
+                    defaults[attr_name] = (True, fi.default)
+                else:
+                    defaults[attr_name] = (False, fi.default)
             elif fi.primary_key and fi.autoincrement or is_nullable:
                 defaults[attr_name] = (False, None)
             else:
@@ -546,6 +562,8 @@ class ModelMeta(type):
         cls.__ra_bool_cols__ = bool_cols  # type: ignore[attr-defined]
         cls.__ra_json_cols__ = json_cols  # type: ignore[attr-defined]
         cls.__ra_datetime_cols__ = datetime_cols  # type: ignore[attr-defined]
+        cls.__ra_date_cols__ = date_cols  # type: ignore[attr-defined]
+        cls.__ra_uuid_cols__ = uuid_cols  # type: ignore[attr-defined]
         cls.__ra_relationships__ = relationships  # type: ignore[attr-defined]
         cls.c = table.c  # type: ignore[attr-defined]
         cls.col = table.c  # type: ignore[attr-defined]
@@ -571,6 +589,8 @@ class Model(metaclass=ModelMeta):
     __ra_bool_cols__: list[bool]
     __ra_json_cols__: list[bool]
     __ra_datetime_cols__: list[bool]
+    __ra_date_cols__: list[bool]
+    __ra_uuid_cols__: list[bool]
     __ra_relationships__: dict[str, RelationshipAttr]
 
     def __init__(self, **kwargs: Any) -> None:

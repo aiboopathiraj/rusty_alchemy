@@ -326,7 +326,16 @@ impl QueryResult {
         Ok(out)
     }
 
-    #[pyo3(signature = (model_cls, bool_cols=None, json_cols=None, datetime_cols=None, db_ref=None))]
+    #[pyo3(signature = (
+        model_cls,
+        bool_cols=None,
+        json_cols=None,
+        datetime_cols=None,
+        date_cols=None,
+        uuid_cols=None,
+        db_ref=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn hydrate_models(
         &mut self,
         py: Python<'_>,
@@ -334,11 +343,15 @@ impl QueryResult {
         bool_cols: Option<Vec<bool>>,
         json_cols: Option<Vec<bool>>,
         datetime_cols: Option<Vec<bool>>,
+        date_cols: Option<Vec<bool>>,
+        uuid_cols: Option<Vec<bool>>,
         db_ref: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<Py<PyAny>>> {
         let b_flags = bool_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
         let j_flags = json_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
         let dt_flags = datetime_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
+        let d_flags = date_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
+        let u_flags = uuid_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
         let slice = &self.rows[self.pos..];
         let out = hydrate_model_instances(
             py,
@@ -349,6 +362,8 @@ impl QueryResult {
                 bool_cols: &b_flags,
                 json_cols: &j_flags,
                 datetime_cols: &dt_flags,
+                date_cols: &d_flags,
+                uuid_cols: &u_flags,
             },
             db_ref,
         )?;

@@ -16,5 +16,6 @@ nav:
   - Queries & Expressions: queries-and-expressions.md
   - Relationships: relationships.md
   - Transactions & Pooling: transactions-and-pooling.md
+  - Async Support: async.md
   - Migration from SQLAlchemy: migration-from-sqlalchemy.md
   - Architecture: architecture.md

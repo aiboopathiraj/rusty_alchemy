@@ -110,6 +110,18 @@ mod tests {
             DatabaseUrl::parse("sqlite:////tmp/app.db").unwrap().target,
             SqliteTarget::File(PathBuf::from("/tmp/app.db"))
         );
+        assert_eq!(
+            DatabaseUrl::parse("sqlite+aiosqlite:///:memory:")
+                .unwrap()
+                .target,
+            SqliteTarget::Memory
+        );
+        assert_eq!(
+            DatabaseUrl::parse("sqlite+aiosqlite:///async.db")
+                .unwrap()
+                .target,
+            SqliteTarget::File(PathBuf::from("async.db"))
+        );
     }
 
     #[test]

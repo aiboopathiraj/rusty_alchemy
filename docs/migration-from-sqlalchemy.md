@@ -12,4 +12,7 @@ You can migrate incrementally—`rusty_alchemy` includes SQLAlchemy 2.0 compatib
 | Insert 1 row | `session.add(u); session.commit()` | `db.save(u)` | `session.add(u); session.commit()` |
 | Query rows | `session.scalars(select(User)).all()` | `db.find(User, ...)` or `db.scalars(select(User)).all()` | `session.scalars(select(User)).all()` |
 | Eager load | `.options(selectinload(User.posts))` | `.include(User.posts)` | `.options(selectinload(User.posts))` |
+| Async | `create_async_engine` + `AsyncSession` | `AsyncDatabase` | `rusty_alchemy.ext.asyncio` |
+| Factories | `sessionmaker` / `async_sessionmaker` | `Database` / `AsyncDatabase` | `sessionmaker` / `async_sessionmaker` |
+| Introspect | `inspect(engine)` | `inspect(db)` | `inspect(engine)` |
 | After close | `DetachedInstanceError` | Plain attributes stay readable | Plain attributes stay readable |

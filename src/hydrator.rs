@@ -8,6 +8,8 @@ pub struct HydrationFlags<'a> {
     pub bool_cols: &'a [bool],
     pub json_cols: &'a [bool],
     pub datetime_cols: &'a [bool],
+    pub date_cols: &'a [bool],
+    pub uuid_cols: &'a [bool],
 }
 
 pub fn hydrate_model_instances(
@@ -45,6 +47,20 @@ pub fn hydrate_model_instances(
     } else {
         None
     };
+    let date_fromisoformat = if flags.date_cols.iter().any(|&b| b) {
+        Some(
+            py.import("datetime")?
+                .getattr("date")?
+                .getattr("fromisoformat")?,
+        )
+    } else {
+        None
+    };
+    let uuid_ctor = if flags.uuid_cols.iter().any(|&b| b) {
+        Some(py.import("uuid")?.getattr("UUID")?)
+    } else {
+        None
+    };
 
     let mut instances = Vec::with_capacity(rows.len());
     for row in rows {
@@ -59,6 +75,8 @@ pub fn hydrate_model_instances(
             let is_bool = flags.bool_cols.get(idx).copied().unwrap_or(false);
             let is_json = flags.json_cols.get(idx).copied().unwrap_or(false);
             let is_dt = flags.datetime_cols.get(idx).copied().unwrap_or(false);
+            let is_date = flags.date_cols.get(idx).copied().unwrap_or(false);
+            let is_uuid = flags.uuid_cols.get(idx).copied().unwrap_or(false);
 
             let py_val = if is_bool {
                 match val {
@@ -75,6 +93,16 @@ pub fn hydrate_model_instances(
             } else if is_dt {
                 match (val, &dt_fromisoformat) {
                     (SqlValue::Text(s), Some(parse)) => parse.call1((s.as_str(),))?.unbind(),
+                    _ => val.to_py(py)?,
+                }
+            } else if is_date {
+                match (val, &date_fromisoformat) {
+                    (SqlValue::Text(s), Some(parse)) => parse.call1((s.as_str(),))?.unbind(),
+                    _ => val.to_py(py)?,
+                }
+            } else if is_uuid {
+                match (val, &uuid_ctor) {
+                    (SqlValue::Text(s), Some(ctor)) => ctor.call1((s.as_str(),))?.unbind(),
                     _ => val.to_py(py)?,
                 }
             } else {

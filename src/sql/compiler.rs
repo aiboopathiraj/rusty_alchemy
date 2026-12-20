@@ -86,11 +86,13 @@ pub fn compile_delete_cached(
     compile_delete_uncached(stmt)
 }
 
-fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
-    let dialect = SqliteDialect;
-    let mut sql = String::with_capacity(128);
-    let mut params = Vec::new();
-
+fn compile_select_core(
+    dialect: &SqliteDialect,
+    stmt: &Select,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    include_tail_clauses: bool,
+) {
     sql.push_str("SELECT ");
     if stmt.distinct {
         sql.push_str("DISTINCT ");
@@ -99,10 +101,9 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
         if idx > 0 {
             sql.push_str(", ");
         }
-        write_expr(&dialect, col, &mut sql, &mut params);
+        write_expr(dialect, col, sql, params);
     }
 
-    // Determine FROM tables (explicit from_tables + any table names referenced in columns/where/group/order)
     let mut from_names: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for t in &stmt.from_tables {
@@ -144,7 +145,7 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
         }
         sql.push_str(&dialect.quote_ident(join.table.name()));
         sql.push_str(" ON ");
-        write_expr(&dialect, &join.on_clause, &mut sql, &mut params);
+        write_expr(dialect, &join.on_clause, sql, params);
     }
 
     if !stmt.where_clauses.is_empty() {
@@ -155,10 +156,10 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
             }
             if stmt.where_clauses.len() > 1 && needs_parens(w) {
                 sql.push('(');
-                write_expr(&dialect, w, &mut sql, &mut params);
+                write_expr(dialect, w, sql, params);
                 sql.push(')');
             } else {
-                write_expr(&dialect, w, &mut sql, &mut params);
+                write_expr(dialect, w, sql, params);
             }
         }
     }
@@ -169,7 +170,7 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
             if idx > 0 {
                 sql.push_str(", ");
             }
-            write_expr(&dialect, g, &mut sql, &mut params);
+            write_expr(dialect, g, sql, params);
         }
     }
 
@@ -179,34 +180,73 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
             if idx > 0 {
                 sql.push_str(" AND ");
             }
-            write_expr(&dialect, h, &mut sql, &mut params);
+            write_expr(dialect, h, sql, params);
         }
     }
 
-    if !stmt.order_by.is_empty() {
-        sql.push_str(" ORDER BY ");
-        for (idx, o) in stmt.order_by.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
+    if include_tail_clauses {
+        if !stmt.order_by.is_empty() {
+            sql.push_str(" ORDER BY ");
+            for (idx, o) in stmt.order_by.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                write_expr(dialect, o, sql, params);
             }
-            write_expr(&dialect, o, &mut sql, &mut params);
+        }
+
+        if let Some(limit) = stmt.limit {
+            sql.push_str(" LIMIT ");
+            sql.push_str(&dialect.placeholder(params.len() + 1));
+            params.push(SqlValue::Integer(limit));
+        }
+
+        if let Some(offset) = stmt.offset {
+            if stmt.limit.is_none() {
+                sql.push_str(" LIMIT -1");
+            }
+            sql.push_str(" OFFSET ");
+            sql.push_str(&dialect.placeholder(params.len() + 1));
+            params.push(SqlValue::Integer(offset));
         }
     }
+}
 
-    if let Some(limit) = stmt.limit {
-        sql.push_str(" LIMIT ");
-        sql.push_str(&dialect.placeholder(params.len() + 1));
-        params.push(SqlValue::Integer(limit));
-    }
+fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
+    let dialect = SqliteDialect;
+    let mut sql = String::with_capacity(128);
+    let mut params = Vec::new();
 
-    if let Some(offset) = stmt.offset {
-        if stmt.limit.is_none() {
-            // SQLite requires LIMIT before OFFSET
-            sql.push_str(" LIMIT -1");
+    if stmt.unions.is_empty() {
+        compile_select_core(&dialect, stmt, &mut sql, &mut params, true);
+    } else {
+        compile_select_core(&dialect, stmt, &mut sql, &mut params, false);
+        for (is_all, other) in &stmt.unions {
+            sql.push_str(if *is_all { " UNION ALL " } else { " UNION " });
+            compile_select_core(&dialect, other, &mut sql, &mut params, true);
         }
-        sql.push_str(" OFFSET ");
-        sql.push_str(&dialect.placeholder(params.len() + 1));
-        params.push(SqlValue::Integer(offset));
+        if !stmt.order_by.is_empty() {
+            sql.push_str(" ORDER BY ");
+            for (idx, o) in stmt.order_by.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                write_expr(&dialect, o, &mut sql, &mut params);
+            }
+        }
+        if let Some(limit) = stmt.limit {
+            sql.push_str(" LIMIT ");
+            sql.push_str(&dialect.placeholder(params.len() + 1));
+            params.push(SqlValue::Integer(limit));
+        }
+        if let Some(offset) = stmt.offset {
+            if stmt.limit.is_none() {
+                sql.push_str(" LIMIT -1");
+            }
+            sql.push_str(" OFFSET ");
+            sql.push_str(&dialect.placeholder(params.len() + 1));
+            params.push(SqlValue::Integer(offset));
+        }
     }
 
     Ok(CompiledSql { sql, params })
@@ -507,6 +547,61 @@ fn write_expr(
             sql.push_str(" AS ");
             sql.push_str(&dialect.quote_ident(alias));
         }
+        ExprNode::Case { whens, else_expr } => {
+            sql.push_str("CASE");
+            for (cond, val) in whens {
+                sql.push_str(" WHEN ");
+                write_expr(dialect, cond, sql, params);
+                sql.push_str(" THEN ");
+                write_expr(dialect, val, sql, params);
+            }
+            if let Some(e) = else_expr {
+                sql.push_str(" ELSE ");
+                write_expr(dialect, e, sql, params);
+            }
+            sql.push_str(" END");
+        }
+        ExprNode::Cast { expr, sql_type } => {
+            sql.push_str("CAST(");
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(" AS ");
+            sql.push_str(sql_type);
+            sql.push(')');
+        }
+        ExprNode::Distinct(expr) => {
+            sql.push_str("DISTINCT ");
+            write_expr(dialect, expr, sql, params);
+        }
+        ExprNode::Subquery {
+            sql: sub_sql,
+            params: sub_params,
+        } => {
+            sql.push('(');
+            sql.push_str(sub_sql);
+            sql.push(')');
+            params.extend(sub_params.iter().cloned());
+        }
+        ExprNode::InSubquery {
+            expr,
+            sql: sub_sql,
+            params: sub_params,
+            negated,
+        } => {
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(if *negated { " NOT IN (" } else { " IN (" });
+            sql.push_str(sub_sql);
+            sql.push(')');
+            params.extend(sub_params.iter().cloned());
+        }
+        ExprNode::Exists {
+            sql: sub_sql,
+            params: sub_params,
+        } => {
+            sql.push_str("EXISTS (");
+            sql.push_str(sub_sql);
+            sql.push(')');
+            params.extend(sub_params.iter().cloned());
+        }
         ExprNode::Raw(raw) => {
             sql.push_str(raw);
         }
@@ -536,7 +631,20 @@ fn collect_expr_tables(node: &ExprNode, out: &mut Vec<String>) {
         }
         ExprNode::Unary { expr, .. }
         | ExprNode::OrderBy { expr, .. }
-        | ExprNode::Alias { expr, .. } => collect_expr_tables(expr, out),
+        | ExprNode::Alias { expr, .. }
+        | ExprNode::Distinct(expr)
+        | ExprNode::Cast { expr, .. } => collect_expr_tables(expr, out),
+        ExprNode::Case { whens, else_expr } => {
+            for (c, v) in whens {
+                collect_expr_tables(c, out);
+                collect_expr_tables(v, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_tables(e, out);
+            }
+        }
+        ExprNode::InSubquery { expr, .. } => collect_expr_tables(expr, out),
+        ExprNode::Subquery { .. } | ExprNode::Exists { .. } => {}
         ExprNode::InList { expr, items, .. } => {
             collect_expr_tables(expr, out);
             for i in items {
@@ -676,6 +784,63 @@ fn fingerprint_expr(node: &ExprNode, key: &mut String, params: &mut Vec<SqlValue
             key.push_str(alias);
             key.push(')');
         }
+        ExprNode::Case { whens, else_expr } => {
+            key.push_str("CASE(");
+            for (c, v) in whens {
+                fingerprint_expr(c, key, params);
+                key.push(':');
+                fingerprint_expr(v, key, params);
+                key.push(';');
+            }
+            if let Some(e) = else_expr {
+                key.push_str("E:");
+                fingerprint_expr(e, key, params);
+            }
+            key.push(')');
+        }
+        ExprNode::Cast { expr, sql_type } => {
+            key.push_str("CAST(");
+            fingerprint_expr(expr, key, params);
+            key.push(':');
+            key.push_str(sql_type);
+            key.push(')');
+        }
+        ExprNode::Distinct(expr) => {
+            key.push_str("DST(");
+            fingerprint_expr(expr, key, params);
+            key.push(')');
+        }
+        ExprNode::Subquery {
+            sql: sub_sql,
+            params: sub_params,
+        } => {
+            key.push_str("SQ{");
+            key.push_str(sub_sql);
+            key.push('}');
+            params.extend(sub_params.iter().cloned());
+        }
+        ExprNode::InSubquery {
+            expr,
+            sql: sub_sql,
+            params: sub_params,
+            negated,
+        } => {
+            key.push_str(if *negated { "NISQ(" } else { "ISQ(" });
+            fingerprint_expr(expr, key, params);
+            key.push('{');
+            key.push_str(sub_sql);
+            key.push_str("})");
+            params.extend(sub_params.iter().cloned());
+        }
+        ExprNode::Exists {
+            sql: sub_sql,
+            params: sub_params,
+        } => {
+            key.push_str("EX{");
+            key.push_str(sub_sql);
+            key.push('}');
+            params.extend(sub_params.iter().cloned());
+        }
         ExprNode::Raw(r) => {
             key.push_str("R{");
             key.push_str(r);
@@ -684,7 +849,12 @@ fn fingerprint_expr(node: &ExprNode, key: &mut String, params: &mut Vec<SqlValue
     }
 }
 
-fn fingerprint_select(stmt: &Select, key: &mut String, params: &mut Vec<SqlValue>) {
+fn fingerprint_select_core(
+    stmt: &Select,
+    key: &mut String,
+    params: &mut Vec<SqlValue>,
+    include_tail: bool,
+) {
     key.push_str(if stmt.distinct { "SD|" } else { "S|" });
     for c in &stmt.columns {
         fingerprint_expr(c, key, params);
@@ -714,17 +884,43 @@ fn fingerprint_select(stmt: &Select, key: &mut String, params: &mut Vec<SqlValue
     for h in &stmt.having {
         fingerprint_expr(h, key, params);
     }
-    key.push_str("|O:");
-    for o in &stmt.order_by {
-        fingerprint_expr(o, key, params);
+    if include_tail {
+        key.push_str("|O:");
+        for o in &stmt.order_by {
+            fingerprint_expr(o, key, params);
+        }
+        if let Some(limit) = stmt.limit {
+            key.push_str("|L");
+            params.push(SqlValue::Integer(limit));
+        }
+        if let Some(offset) = stmt.offset {
+            key.push_str("|OF");
+            params.push(SqlValue::Integer(offset));
+        }
     }
-    if let Some(limit) = stmt.limit {
-        key.push_str("|L");
-        params.push(SqlValue::Integer(limit));
-    }
-    if let Some(offset) = stmt.offset {
-        key.push_str("|OF");
-        params.push(SqlValue::Integer(offset));
+}
+
+fn fingerprint_select(stmt: &Select, key: &mut String, params: &mut Vec<SqlValue>) {
+    if stmt.unions.is_empty() {
+        fingerprint_select_core(stmt, key, params, true);
+    } else {
+        fingerprint_select_core(stmt, key, params, false);
+        for (is_all, other) in &stmt.unions {
+            key.push_str(if *is_all { "|UA|" } else { "|U|" });
+            fingerprint_select_core(other, key, params, true);
+        }
+        key.push_str("|O:");
+        for o in &stmt.order_by {
+            fingerprint_expr(o, key, params);
+        }
+        if let Some(limit) = stmt.limit {
+            key.push_str("|L");
+            params.push(SqlValue::Integer(limit));
+        }
+        if let Some(offset) = stmt.offset {
+            key.push_str("|OF");
+            params.push(SqlValue::Integer(offset));
+        }
     }
 }
 
@@ -826,6 +1022,7 @@ mod tests {
             inner: Arc::new(TableDef {
                 name: "users".into(),
                 columns: vec![id, name],
+                indexes: vec![],
             }),
         }
     }
@@ -863,6 +1060,7 @@ mod tests {
             limit: Some(10),
             offset: None,
             distinct: false,
+            unions: vec![],
             includes: vec![],
             orm_model: None,
         };
@@ -908,6 +1106,7 @@ mod tests {
             limit: None,
             offset: None,
             distinct: false,
+            unions: vec![],
             includes: vec![],
             orm_model: None,
         };

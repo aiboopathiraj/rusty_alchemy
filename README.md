@@ -68,11 +68,12 @@ print(loaded.to_dict())  # {'id': 1, 'name': 'Alice', 'email': 'alice@example.co
 print([p.title for p in loaded.posts])
 ```
 
-### SQLAlchemy 2.0 Compatibility Mode
+### SQLAlchemy 2.0 Compatibility & Async Mode
 
 ```python
 from rusty_alchemy import ForeignKey, String, create_engine, select
-from rusty_alchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from rusty_alchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from rusty_alchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 class Base(DeclarativeBase):
     pass
@@ -82,14 +83,21 @@ class Account(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     owner: Mapped[str] = mapped_column(String(60))
 
+# Sync
 engine = create_engine("sqlite:///:memory:")
 Base.metadata.create_all(engine)
-
-with Session(engine) as session:
+SessionLocal = sessionmaker(engine)
+with SessionLocal() as session:
     session.add(Account(owner="Alice"))
     session.commit()
     acc = session.scalars(select(Account).where(Account.owner == "Alice")).one()
+
+# Async (supports sqlite+aiosqlite:// URLs out of the box)
+async_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+AsyncSessionLocal = async_sessionmaker(async_engine, expire_on_commit=False)
 ```
+
+Available SQLAlchemy-compatible submodules: `rusty_alchemy.orm`, `rusty_alchemy.ext.asyncio`, `rusty_alchemy.sql`, `rusty_alchemy.schema`, `rusty_alchemy.engine`, `rusty_alchemy.types`, and `rusty_alchemy.exc`.
 
 ---
 
@@ -136,6 +144,7 @@ Full guides live in [`docs/`](docs/index.md):
 - [Queries & Expressions](docs/queries-and-expressions.md)
 - [Relationships](docs/relationships.md)
 - [Transactions & Pooling](docs/transactions-and-pooling.md)
+- [Async Support](docs/async.md)
 - [Migration from SQLAlchemy](docs/migration-from-sqlalchemy.md)
 - [Architecture](docs/architecture.md)
 

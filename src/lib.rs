@@ -13,10 +13,15 @@ use crate::engine::{Connection, Engine};
 use crate::error::register_exceptions;
 use crate::result::{MappingResult, QueryResult, Row, RowIter, ScalarResult};
 use crate::schema::{
-    Column, ColumnCollection, ColumnCollectionIter, ForeignKey, MetaData, PySqlType, Table,
+    Column, ColumnCollection, ColumnCollectionIter, ForeignKey, Index, MetaData, PySqlType, Table,
 };
-use crate::sql::stmt::{delete, insert, select, update, Delete, Insert, Select, Update};
-use crate::sql::{and_, asc, desc, literal, not_, or_, text, Expr, FuncNamespace, SqlFunction};
+use crate::sql::stmt::{
+    delete, insert, select, union, union_all, update, Delete, Insert, Select, Update,
+};
+use crate::sql::{
+    and_, asc, between, case, cast, desc, distinct, exists, literal, not_, null, or_, sql_false,
+    sql_true, text, Expr, FuncNamespace, SqlFunction,
+};
 
 #[pyfunction]
 #[pyo3(signature = (url, *, echo=false, pool_size=5, max_overflow=10, foreign_keys=true, wal_mode=true))]
@@ -43,6 +48,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MappingResult>()?;
     m.add_class::<PySqlType>()?;
     m.add_class::<ForeignKey>()?;
+    m.add_class::<Index>()?;
     m.add_class::<Column>()?;
     m.add_class::<ColumnCollection>()?;
     m.add_class::<ColumnCollectionIter>()?;
@@ -61,11 +67,21 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(insert, m)?)?;
     m.add_function(wrap_pyfunction!(update, m)?)?;
     m.add_function(wrap_pyfunction!(delete, m)?)?;
+    m.add_function(wrap_pyfunction!(union, m)?)?;
+    m.add_function(wrap_pyfunction!(union_all, m)?)?;
     m.add_function(wrap_pyfunction!(and_, m)?)?;
     m.add_function(wrap_pyfunction!(or_, m)?)?;
     m.add_function(wrap_pyfunction!(not_, m)?)?;
     m.add_function(wrap_pyfunction!(asc, m)?)?;
     m.add_function(wrap_pyfunction!(desc, m)?)?;
+    m.add_function(wrap_pyfunction!(between, m)?)?;
+    m.add_function(wrap_pyfunction!(case, m)?)?;
+    m.add_function(wrap_pyfunction!(cast, m)?)?;
+    m.add_function(wrap_pyfunction!(distinct, m)?)?;
+    m.add_function(wrap_pyfunction!(exists, m)?)?;
+    m.add_function(wrap_pyfunction!(null, m)?)?;
+    m.add_function(wrap_pyfunction!(sql_true, m)?)?;
+    m.add_function(wrap_pyfunction!(sql_false, m)?)?;
     m.add_function(wrap_pyfunction!(literal, m)?)?;
     m.add_function(wrap_pyfunction!(text, m)?)?;
     Ok(())

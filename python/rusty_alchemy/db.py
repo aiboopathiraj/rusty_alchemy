@@ -156,6 +156,12 @@ class Database:
             return active.execute(target, params)
         return self.engine.execute(target, params)
 
+    def scalar(self, target: Any, params: Any = None) -> Any:
+        orm_model = getattr(target, "_orm_model", None)
+        if orm_model is not None:
+            return self.scalars(target).first()
+        return self.execute(target, params).scalar()
+
     def scalars(self, stmt: Select | Any) -> ModelScalarResult | Any:
         orm_model = getattr(stmt, "_orm_model", None)
         res = self.execute(stmt)
@@ -167,6 +173,8 @@ class Database:
             bool_cols=orm_model.__ra_bool_cols__,
             json_cols=orm_model.__ra_json_cols__,
             datetime_cols=orm_model.__ra_datetime_cols__,
+            date_cols=orm_model.__ra_date_cols__,
+            uuid_cols=orm_model.__ra_uuid_cols__,
             db_ref=weakref.ref(self),
         )
         includes = getattr(stmt, "_includes", [])
@@ -505,8 +513,14 @@ def selectinload(*relations: Any) -> tuple[str, ...]:
     return tuple(_normalize_includes(relations))
 
 
+joinedload = selectinload
+subqueryload = selectinload
+
+
 __all__ = [
     "Database",
     "ModelScalarResult",
+    "joinedload",
     "selectinload",
+    "subqueryload",
 ]

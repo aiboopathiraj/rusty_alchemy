@@ -9,7 +9,9 @@ use crate::schema::Table;
 use crate::sql::compiler::{
     compile_delete_cached, compile_insert_cached, compile_select_cached, compile_update_cached,
 };
-use crate::sql::{extract_expr_node, extract_expr_with_tables, BinaryOp, ColumnRef, ExprNode};
+use crate::sql::{
+    extract_expr_node, extract_expr_with_tables, BinaryOp, ColumnRef, Expr, ExprNode,
+};
 use crate::value::SqlValue;
 
 #[derive(Clone, Debug)]
@@ -33,6 +35,7 @@ pub struct Select {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub distinct: bool,
+    pub unions: Vec<(bool, Select)>,
     pub includes: Vec<String>,
     pub orm_model: Option<Arc<Py<PyAny>>>,
 }
@@ -270,6 +273,42 @@ impl Select {
             }
         }
         Ok(next)
+    }
+
+    #[pyo3(signature = (*others))]
+    pub fn union(&self, others: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let mut next = self.clone();
+        for item in others.iter() {
+            let sel = item.extract::<PyRef<'_, Select>>()?.clone();
+            next.unions.push((false, sel));
+        }
+        Ok(next)
+    }
+
+    #[pyo3(signature = (*others))]
+    pub fn union_all(&self, others: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let mut next = self.clone();
+        for item in others.iter() {
+            let sel = item.extract::<PyRef<'_, Select>>()?.clone();
+            next.unions.push((true, sel));
+        }
+        Ok(next)
+    }
+
+    pub fn scalar_subquery(&self) -> PyResult<Expr> {
+        let compiled = compile_select_cached(self, None)?;
+        Ok(Expr::new(ExprNode::Subquery {
+            sql: compiled.sql,
+            params: compiled.params,
+        }))
+    }
+
+    pub fn exists(&self) -> PyResult<Expr> {
+        let compiled = compile_select_cached(self, None)?;
+        Ok(Expr::new(ExprNode::Exists {
+            sql: compiled.sql,
+            params: compiled.params,
+        }))
     }
 
     #[getter]
@@ -541,9 +580,42 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
         limit: None,
         offset: None,
         distinct: false,
+        unions: Vec::new(),
         includes: Vec::new(),
         orm_model,
     })
+}
+
+#[pyfunction]
+#[pyo3(signature = (*selects))]
+pub fn union(selects: &Bound<'_, PyTuple>) -> PyResult<Select> {
+    combine_union(selects, false)
+}
+
+#[pyfunction]
+#[pyo3(signature = (*selects))]
+pub fn union_all(selects: &Bound<'_, PyTuple>) -> PyResult<Select> {
+    combine_union(selects, true)
+}
+
+fn combine_union(selects: &Bound<'_, PyTuple>, is_all: bool) -> PyResult<Select> {
+    if selects.is_empty() {
+        return Err(RustyAlchemyError::Argument(
+            "union/union_all requires at least one Select statement".to_string(),
+        )
+        .into());
+    }
+    let mut iter = selects.iter();
+    let mut base = iter
+        .next()
+        .expect("non-empty")
+        .extract::<PyRef<'_, Select>>()?
+        .clone();
+    for item in iter {
+        let s = item.extract::<PyRef<'_, Select>>()?.clone();
+        base.unions.push((is_all, s));
+    }
+    Ok(base)
 }
 
 #[pyfunction]

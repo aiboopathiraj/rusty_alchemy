@@ -118,6 +118,18 @@ class Session:
         else:
             self.commit()
 
+    @contextlib.contextmanager
+    def begin_nested(self) -> Iterator[Session]:
+        conn = self._ensure_tx_conn()
+        sp = conn.begin_nested()
+        try:
+            yield self
+        except BaseException:
+            conn.rollback_savepoint(sp)
+            raise
+        else:
+            conn.release_savepoint(sp)
+
     def _track_loaded(self, instance: Model) -> Model:
         cls = instance.__class__
         pk_col = cls.__ra_pk_col__
@@ -176,6 +188,8 @@ class Session:
             bool_cols=orm_model.__ra_bool_cols__,
             json_cols=orm_model.__ra_json_cols__,
             datetime_cols=orm_model.__ra_datetime_cols__,
+            date_cols=orm_model.__ra_date_cols__,
+            uuid_cols=orm_model.__ra_uuid_cols__,
             db_ref=weakref.ref(self._db),
         )
         includes = getattr(stmt, "_includes", [])
@@ -183,6 +197,10 @@ class Session:
             self._db._eager_load_includes(orm_model, instances, includes)
         tracked = [self._track_loaded(inst) for inst in instances]
         return _SessionModelResult(tracked)
+
+    def scalar(self, stmt: Any, params: Any = None) -> Any:
+        res = self.execute(stmt, params)
+        return res.scalar()
 
     def scalars(self, stmt: Any) -> ModelScalarResult | Any:
         res = self.execute(stmt)
@@ -340,9 +358,40 @@ def Select_where_pk(model_cls: type[Model], pk_col: str, pk: Any) -> Select:
     return select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk)
 
 
+class sessionmaker:
+    """SQLAlchemy-compatible Session factory."""
+
+    def __init__(
+        self,
+        bind: Engine | Database | None = None,
+        *,
+        class_: type[Session] = Session,
+        autoflush: bool = True,
+        expire_on_commit: bool = False,
+        **kw: Any,
+    ) -> None:
+        self.bind = bind
+        self.class_ = class_
+        self.autoflush = autoflush
+        self.expire_on_commit = expire_on_commit
+        self.kw = kw
+
+    def configure(self, *, bind: Engine | Database | None = None, **kw: Any) -> None:
+        if bind is not None:
+            self.bind = bind
+        self.kw.update(kw)
+
+    def __call__(self, **local_kw: Any) -> Session:
+        bind = local_kw.pop("bind", self.bind)
+        if bind is None:
+            raise ArgumentError("sessionmaker has no bind configured; pass bind=engine")
+        return self.class_(bind)
+
+
 __all__ = [
     "DeclarativeBase",
     "Mapped",
     "Session",
     "mapped_column",
+    "sessionmaker",
 ]

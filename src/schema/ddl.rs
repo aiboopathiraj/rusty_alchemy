@@ -1,6 +1,7 @@
 use crate::dialect::sqlite::SqliteDialect;
 use crate::dialect::Dialect;
-use crate::schema::{ColumnDef, Table};
+use crate::error::{Result, RustyAlchemyError};
+use crate::schema::{ColumnDef, Index, Table};
 use crate::value::SqlValue;
 
 pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
@@ -11,7 +12,9 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
         && pk_cols[0].autoincrement
         && matches!(
             pk_cols[0].data_type,
-            crate::schema::DataType::Integer | crate::schema::DataType::BigInteger
+            crate::schema::DataType::Integer
+                | crate::schema::DataType::SmallInteger
+                | crate::schema::DataType::BigInteger
         );
 
     let mut defs = Vec::with_capacity(cols.len() + 1);
@@ -94,6 +97,20 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
 
     let mut out = vec![create_sql];
     out.extend(index_stmts);
+    for idx in &table.inner.indexes {
+        let uniq = if idx.unique { "UNIQUE " } else { "" };
+        let col_list: Vec<String> = idx
+            .columns
+            .iter()
+            .map(|c| dialect.quote_ident(&c.name()))
+            .collect();
+        out.push(format!(
+            "CREATE {uniq}INDEX {if_ne}{} ON {} ({})",
+            dialect.quote_ident(&idx.name),
+            dialect.quote_ident(table.name()),
+            col_list.join(", ")
+        ));
+    }
     out
 }
 
@@ -101,6 +118,39 @@ pub fn compile_drop_table(table: &Table, checkfirst: bool) -> String {
     let dialect = SqliteDialect;
     let if_ex = if checkfirst { "IF EXISTS " } else { "" };
     format!("DROP TABLE {if_ex}{}", dialect.quote_ident(table.name()))
+}
+
+pub fn compile_create_index(index: &Index, checkfirst: bool) -> Result<String> {
+    let dialect = SqliteDialect;
+    let table_name = index
+        .columns
+        .first()
+        .and_then(|c| c.table_name())
+        .ok_or_else(|| {
+            RustyAlchemyError::Argument(format!(
+                "Index '{}' columns must belong to a Table",
+                index.name
+            ))
+        })?;
+    let uniq = if index.unique { "UNIQUE " } else { "" };
+    let if_ne = if checkfirst { "IF NOT EXISTS " } else { "" };
+    let col_list: Vec<String> = index
+        .columns
+        .iter()
+        .map(|c| dialect.quote_ident(&c.name()))
+        .collect();
+    Ok(format!(
+        "CREATE {uniq}INDEX {if_ne}{} ON {} ({})",
+        dialect.quote_ident(&index.name),
+        dialect.quote_ident(&table_name),
+        col_list.join(", ")
+    ))
+}
+
+pub fn compile_drop_index(index: &Index, checkfirst: bool) -> String {
+    let dialect = SqliteDialect;
+    let if_ex = if checkfirst { "IF EXISTS " } else { "" };
+    format!("DROP INDEX {if_ex}{}", dialect.quote_ident(&index.name))
 }
 
 fn format_default_literal(val: &SqlValue) -> Option<String> {
@@ -165,6 +215,7 @@ mod tests {
             inner: Arc::new(TableDef {
                 name: "posts".into(),
                 columns: vec![id_col, user_col],
+                indexes: vec![],
             }),
         };
 

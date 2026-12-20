@@ -7,7 +7,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::error::RustyAlchemyError;
-use crate::schema::{Column, Table};
+use crate::schema::{extract_data_type, Column, Table};
+use crate::sql::compiler::compile_select_cached;
+use crate::sql::stmt::Select;
 use crate::value::SqlValue;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +115,29 @@ pub enum ExprNode {
     Alias {
         expr: Box<ExprNode>,
         alias: String,
+    },
+    Case {
+        whens: Vec<(ExprNode, ExprNode)>,
+        else_expr: Option<Box<ExprNode>>,
+    },
+    Cast {
+        expr: Box<ExprNode>,
+        sql_type: String,
+    },
+    Distinct(Box<ExprNode>),
+    Subquery {
+        sql: String,
+        params: Vec<SqlValue>,
+    },
+    InSubquery {
+        expr: Box<ExprNode>,
+        sql: String,
+        params: Vec<SqlValue>,
+        negated: bool,
+    },
+    Exists {
+        sql: String,
+        params: Vec<SqlValue>,
     },
     Raw(String),
 }
@@ -257,6 +282,15 @@ impl Expr {
     }
 
     pub fn in_(&self, items: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(sel) = items.extract::<PyRef<'_, Select>>() {
+            let compiled = compile_select_cached(&sel, None)?;
+            return Ok(Self::new(ExprNode::InSubquery {
+                expr: Box::new(self.node.clone()),
+                sql: compiled.sql,
+                params: compiled.params,
+                negated: false,
+            }));
+        }
         let mut nodes = Vec::new();
         for item in items.try_iter()? {
             nodes.push(extract_expr_node(&item?)?);
@@ -269,6 +303,15 @@ impl Expr {
     }
 
     pub fn not_in(&self, items: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(sel) = items.extract::<PyRef<'_, Select>>() {
+            let compiled = compile_select_cached(&sel, None)?;
+            return Ok(Self::new(ExprNode::InSubquery {
+                expr: Box::new(self.node.clone()),
+                sql: compiled.sql,
+                params: compiled.params,
+                negated: true,
+            }));
+        }
         let mut nodes = Vec::new();
         for item in items.try_iter()? {
             nodes.push(extract_expr_node(&item?)?);
@@ -469,6 +512,116 @@ pub fn literal(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
 #[pyfunction]
 pub fn text(sql: &str) -> Expr {
     Expr::new(ExprNode::Raw(sql.to_string()))
+}
+
+#[pyfunction]
+pub fn null() -> Expr {
+    Expr::new(ExprNode::Raw("NULL".to_string()))
+}
+
+#[pyfunction(name = "true")]
+pub fn sql_true() -> Expr {
+    Expr::new(ExprNode::Literal(SqlValue::Bool(true)))
+}
+
+#[pyfunction(name = "false")]
+pub fn sql_false() -> Expr {
+    Expr::new(ExprNode::Literal(SqlValue::Bool(false)))
+}
+
+#[pyfunction]
+pub fn distinct(expr: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    let (node, tables) = extract_expr_with_tables(expr)?;
+    Ok(Expr::with_tables(
+        ExprNode::Distinct(Box::new(node)),
+        tables,
+    ))
+}
+
+#[pyfunction]
+pub fn between(
+    expr: &Bound<'_, PyAny>,
+    low: &Bound<'_, PyAny>,
+    high: &Bound<'_, PyAny>,
+) -> PyResult<Expr> {
+    let (node, mut tables) = extract_expr_with_tables(expr)?;
+    let (low_node, low_tables) = extract_expr_with_tables(low)?;
+    let (high_node, high_tables) = extract_expr_with_tables(high)?;
+    tables.extend(low_tables);
+    tables.extend(high_tables);
+    Ok(Expr::with_tables(
+        ExprNode::Between {
+            expr: Box::new(node),
+            low: Box::new(low_node),
+            high: Box::new(high_node),
+        },
+        tables,
+    ))
+}
+
+#[pyfunction]
+pub fn cast(expr: &Bound<'_, PyAny>, target_type: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    let (node, tables) = extract_expr_with_tables(expr)?;
+    let dt = extract_data_type(target_type)?;
+    Ok(Expr::with_tables(
+        ExprNode::Cast {
+            expr: Box::new(node),
+            sql_type: dt.to_sqlite_sql().to_string(),
+        },
+        tables,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (*whens, else_=None))]
+pub fn case(whens: &Bound<'_, PyTuple>, else_: Option<&Bound<'_, PyAny>>) -> PyResult<Expr> {
+    if whens.is_empty() {
+        return Err(RustyAlchemyError::Argument(
+            "case() requires at least one (condition, value) pair".to_string(),
+        )
+        .into());
+    }
+    let mut parsed_whens = Vec::with_capacity(whens.len());
+    let mut tables = Vec::new();
+    for item in whens.iter() {
+        let pair = item.cast::<PyTuple>()?;
+        if pair.len() != 2 {
+            return Err(RustyAlchemyError::Argument(
+                "Each case() condition must be a (condition, value) 2-tuple".to_string(),
+            )
+            .into());
+        }
+        let (cond, cond_tables) = extract_expr_with_tables(&pair.get_item(0)?)?;
+        let (val, val_tables) = extract_expr_with_tables(&pair.get_item(1)?)?;
+        tables.extend(cond_tables);
+        tables.extend(val_tables);
+        parsed_whens.push((cond, val));
+    }
+    let else_expr = match else_ {
+        Some(e) => {
+            let (node, e_tables) = extract_expr_with_tables(e)?;
+            tables.extend(e_tables);
+            Some(Box::new(node))
+        }
+        None => None,
+    };
+    Ok(Expr::with_tables(
+        ExprNode::Case {
+            whens: parsed_whens,
+            else_expr,
+        },
+        tables,
+    ))
+}
+
+#[pyfunction]
+pub fn exists(stmt: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    let sel = stmt.extract::<PyRef<'_, Select>>()?;
+    let compiled = compile_select_cached(&sel, None)?;
+    Ok(Expr::new(ExprNode::Exists {
+        sql: compiled.sql,
+        params: compiled.params,
+    }))
 }
 
 fn combine_logical(clauses: &Bound<'_, PyTuple>, op: BinaryOp) -> PyResult<Expr> {

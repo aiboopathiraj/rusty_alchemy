@@ -38,5 +38,6 @@ users = db.scalars(stmt).all()
 - Pattern matching: `.like()`, `.not_like()`, `.ilike()`, `.contains()`, `.startswith()`, `.endswith()` (escaped safely)
 - Combinators: `&`, `|`, `~`, `and_()`, `or_()`, `not_()`
 - Aggregates & SQL functions: `func.count()`, `func.sum()`, `func.avg()`, `func.min()`, `func.max()`, `func.lower()`, `func.upper()`
+- Conditionals, casting, subqueries & unions: `case()`, `cast()`, `distinct()`, `between()`, `exists()`, `null()`, `true()`, `false()`, `.in_(select(...))`, `.scalar_subquery()`, `union()`, `union_all()`
 - Joins: `.join(Post)` (auto-infers `ON` from `ForeignKey`!) or explicit `.join(Post, User.id == Post.user_id)`, `.outerjoin(...)`
 - `RETURNING`: `insert(...).returning(...)`, `update(...).returning(...)`, `delete(...).returning(...)`
