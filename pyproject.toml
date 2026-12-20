@@ -25,6 +25,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/aiboopathiraj/rusty_alchemy"
+Repository = "https://github.com/aiboopathiraj/rusty_alchemy"
+Issues = "https://github.com/aiboopathiraj/rusty_alchemy/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

@@ -56,4 +56,19 @@ python benches/compare_sqlalchemy.py
 - [ ] Added or updated unit/integration tests for your changes.
 - [ ] Updated relevant documentation in `docs/` or `README.md`.
 - [ ] Kept public Python DX clean, typed (`.pyi` stubs), and documented.
-- [ ] `cargo fmt --check`, `cargo clippy`, `cargo test`, and `pytest` all pass.
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `pytest` all pass.
+
+## Releasing & Publishing to PyPI
+
+Releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml) using PyPI Trusted Publishing (OIDC):
+
+1. On [PyPI](https://pypi.org/), add a **Trusted Publisher** for your GitHub repository with:
+   - Workflow name: `release.yml`
+   - Environment name: `pypi`
+2. In GitHub repository **Settings → Environments**, create an environment named `pypi`.
+3. Bump the version in `Cargo.toml`, `pyproject.toml`, `python/rusty_alchemy/__init__.py`, and `CHANGELOG.md`.
+4. Tag and push to trigger multi-platform wheel builds, PyPI upload, and a GitHub Release:
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```

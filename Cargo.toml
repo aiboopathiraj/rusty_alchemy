@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "A Python-DX-first, Rust-backed SQLAlchemy alternative powered by PyO3"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/aiboopathiraj/rusty_alchemy"
 readme = "README.md"
 keywords = ["sql", "orm", "sqlalchemy", "pyo3", "sqlite"]
 categories = ["database", "api-bindings"]
