@@ -1,6 +1,6 @@
 from datetime import datetime
-import pytest
 
+import pytest
 from rusty_alchemy import (
     Database,
     Field,
@@ -98,10 +98,9 @@ def test_save_all_batch_and_transactions() -> None:
         assert batch[-1].id == 500
         assert db.count(Item, active=True) == 250
 
-        with pytest.raises(IntegrityError):
-            with db.transaction():
-                db.save(Item(name="Valid", sku="NEW-1"))
-                # Duplicate SKU triggers IntegrityError -> transaction rolls back NEW-1 too
-                db.save(Item(name="Dup", sku="SKU-0"))
+        with pytest.raises(IntegrityError), db.transaction():
+            db.save(Item(name="Valid", sku="NEW-1"))
+            # Duplicate SKU triggers IntegrityError -> transaction rolls back NEW-1 too
+            db.save(Item(name="Dup", sku="SKU-0"))
 
         assert db.find_one(Item, sku="NEW-1") is None

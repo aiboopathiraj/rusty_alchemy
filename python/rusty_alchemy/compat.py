@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import weakref
-from typing import Any, ClassVar, Iterator, Sequence, TypeVar
+from collections.abc import Iterator, Sequence
+from typing import Any, ClassVar, TypeVar
 
-from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, insert, update, delete
+from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, delete, insert, update
 from rusty_alchemy.db import Database, ModelScalarResult
 from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
 from rusty_alchemy.model import Field, Mapped, Model
@@ -228,7 +229,7 @@ class Session:
                         insert(cls.__table__).returning(cls.__ra_columns__[pk_col]),
                         rows,
                     ).scalars().all()
-                    for inst, pk_val in zip(group, pk_vals):
+                    for inst, pk_val in zip(group, pk_vals, strict=True):
                         inst.__dict__[pk_col] = pk_val
                         inst.__dict__["_ra_db"] = db_weak
                         self._track_loaded(inst)

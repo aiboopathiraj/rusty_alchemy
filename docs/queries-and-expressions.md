@@ -1,0 +1,42 @@
+# Queries & Expressions
+
+`rusty_alchemy` supports both one-liner `Database` methods and full SQLAlchemy-style expressions compiled in Rust.
+
+## Everyday `Database` Helpers
+
+```python
+user = db.get(User, 1)
+users = db.find(User, active=True, order_by=User.id.desc(), limit=20)
+one = db.one(User, email="alice@example.com")
+total = db.count(User, active=True)
+```
+
+## Fluent SQL Expressions
+
+```python
+from rusty_alchemy import and_, or_, not_, func, select, update, delete
+
+stmt = (
+    select(User)
+    .where(
+        and_(
+            User.active == True,
+            or_(User.name.startswith("Al"), User.email.contains("example")),
+        )
+    )
+    .order_by(User.id.asc())
+    .limit(50)
+    .offset(0)
+)
+users = db.scalars(stmt).all()
+```
+
+### Supported Operators & Functions
+- Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`, `.between(low, high)`
+- Null checks: `col == None`, `col != None`, `.is_(None)`, `.is_not(None)`
+- Membership: `.in_(seq)`, `.not_in(seq)` (empty lists compile safely to `1 != 1` / `1 = 1`)
+- Pattern matching: `.like()`, `.not_like()`, `.ilike()`, `.contains()`, `.startswith()`, `.endswith()` (escaped safely)
+- Combinators: `&`, `|`, `~`, `and_()`, `or_()`, `not_()`
+- Aggregates & SQL functions: `func.count()`, `func.sum()`, `func.avg()`, `func.min()`, `func.max()`, `func.lower()`, `func.upper()`
+- Joins: `.join(Post)` (auto-infers `ON` from `ForeignKey`!) or explicit `.join(Post, User.id == Post.user_id)`, `.outerjoin(...)`
+- `RETURNING`: `insert(...).returning(...)`, `update(...).returning(...)`, `delete(...).returning(...)`

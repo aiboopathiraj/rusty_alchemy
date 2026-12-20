@@ -3,16 +3,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import weakref
-from typing import Any, Iterator, Sequence, TypeVar
+from collections.abc import Iterator, Sequence
+from typing import Any, TypeVar
 
 from rusty_alchemy._core import (
     Connection,
     Delete,
     Engine,
-    Insert,
     Result,
     Select,
-    Update,
     create_engine,
     delete,
     func,
@@ -335,7 +334,7 @@ class Database:
                         insert(cls.__table__).returning(cls.__ra_columns__[pk_col]),
                         rows,
                     ).scalars().all()
-                    for inst, pk_val in zip(group, pk_values):
+                    for inst, pk_val in zip(group, pk_values, strict=True):
                         inst.__dict__[pk_col] = pk_val
                         inst.__dict__["_ra_db"] = db_weak
                         self._cascade_pending_children(inst)

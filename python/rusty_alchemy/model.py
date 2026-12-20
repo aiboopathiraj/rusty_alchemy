@@ -341,7 +341,7 @@ def _unwrap_annotation(ann: Any) -> tuple[Any, bool, bool, str | None]:
             current = args[0]
             origin = get_origin(current)
 
-    if origin in (list, typing.List):
+    if origin is list:
         args = get_args(current)
         target_name = None
         if args:
@@ -479,10 +479,8 @@ class ModelMeta(type):
             py_type, ann_nullable, is_many_ann, rel_target_ann = (
                 _unwrap_annotation(ann) if ann is not None else (str, False, False, None)
             )
-            if is_many_ann or rel_target_ann is not None:
-                # Annotated relationship without explicit relationship() call? Skip unless RelationshipInfo
-                if isinstance(raw_val, RelationshipInfo):
-                    continue
+            if (is_many_ann or rel_target_ann is not None) and isinstance(raw_val, RelationshipInfo):
+                continue
 
             if isinstance(raw_val, FieldInfo):
                 fi = raw_val
@@ -533,9 +531,7 @@ class ModelMeta(type):
                 defaults[attr_name] = (True, fi.default_factory)
             elif fi.default is not _MISSING:
                 defaults[attr_name] = (False, fi.default)
-            elif fi.primary_key and fi.autoincrement:
-                defaults[attr_name] = (False, None)
-            elif is_nullable:
+            elif fi.primary_key and fi.autoincrement or is_nullable:
                 defaults[attr_name] = (False, None)
             else:
                 required_fields.add(attr_name)

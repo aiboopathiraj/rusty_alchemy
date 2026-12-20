@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import pytest
-
-from rusty_alchemy import Database, Field, Model, OperationalError, relationship, select, selectinload
+from rusty_alchemy import (
+    Database,
+    Field,
+    Model,
+    OperationalError,
+    relationship,
+    select,
+    selectinload,
+)
 
 
 class Author(Model):
@@ -10,7 +17,7 @@ class Author(Model):
 
     id: int | None = Field(primary_key=True, default=None)
     name: str
-    articles: list["Article"] = relationship(back_populates="author")
+    articles: list[Article] = relationship(back_populates="author")
 
 
 class Article(Model):

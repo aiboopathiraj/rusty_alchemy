@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import pytest
 
+import pytest
 from rusty_alchemy import Column, Integer, MetaData, String, Table, create_engine, insert, select
 
 
@@ -26,10 +26,9 @@ def test_transaction_commit_and_rollback_on_error(memory_engine) -> None:
 
     assert memory_engine.execute(select(accounts.c.balance)).scalar_one() == 100
 
-    with pytest.raises(RuntimeError):
-        with memory_engine.begin() as conn:
-            conn.execute(insert(accounts).values(owner="Bob", balance=200))
-            raise RuntimeError("abort!")
+    with pytest.raises(RuntimeError), memory_engine.begin() as conn:
+        conn.execute(insert(accounts).values(owner="Bob", balance=200))
+        raise RuntimeError("abort!")
 
     # Bob was rolled back
     assert memory_engine.execute(select(accounts.c.owner)).scalars().all() == ["Alice"]

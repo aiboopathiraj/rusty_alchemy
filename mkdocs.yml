@@ -1,0 +1,20 @@
+site_name: rusty_alchemy
+site_description: An easier-than-SQLAlchemy, Rust-backed database toolkit and ORM for Python
+repo_name: rusty_alchemy
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.instant
+
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - Models & Fields: models-and-fields.md
+  - Queries & Expressions: queries-and-expressions.md
+  - Relationships: relationships.md
+  - Transactions & Pooling: transactions-and-pooling.md
+  - Migration from SQLAlchemy: migration-from-sqlalchemy.md
+  - Architecture: architecture.md

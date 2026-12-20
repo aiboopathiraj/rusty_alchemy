@@ -1,5 +1,4 @@
 import pytest
-
 from rusty_alchemy import (
     Boolean,
     Column,
@@ -12,7 +11,6 @@ from rusty_alchemy import (
     String,
     Table,
     and_,
-    create_engine,
     delete,
     func,
     insert,

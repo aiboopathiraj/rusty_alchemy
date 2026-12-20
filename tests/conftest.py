@@ -1,6 +1,6 @@
 from pathlib import Path
-import pytest
 
+import pytest
 from rusty_alchemy import Engine, create_engine
 
 
