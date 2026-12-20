@@ -1,0 +1,913 @@
+use std::collections::HashSet;
+
+use crate::dialect::sqlite::SqliteDialect;
+use crate::dialect::Dialect;
+use crate::error::{Result, RustyAlchemyError};
+use crate::sql::cache::SqlCompileCache;
+use crate::sql::stmt::{Delete, Insert, Select, Update};
+use crate::sql::{BinaryOp, ExprNode, OrderDir, UnaryOp};
+use crate::value::SqlValue;
+
+#[derive(Clone, Debug)]
+pub struct CompiledSql {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+}
+
+pub fn compile_select_cached(
+    stmt: &Select,
+    cache: Option<&SqlCompileCache>,
+) -> Result<CompiledSql> {
+    if let Some(c) = cache {
+        let mut key = String::with_capacity(128);
+        let mut params = Vec::new();
+        fingerprint_select(stmt, &mut key, &mut params);
+        if let Some(sql) = c.get(&key) {
+            return Ok(CompiledSql { sql, params });
+        }
+        let compiled = compile_select_uncached(stmt)?;
+        c.insert(key, compiled.sql.clone());
+        return Ok(compiled);
+    }
+    compile_select_uncached(stmt)
+}
+
+pub fn compile_insert_cached(
+    stmt: &Insert,
+    cache: Option<&SqlCompileCache>,
+) -> Result<CompiledSql> {
+    if let Some(c) = cache {
+        let mut key = String::with_capacity(96);
+        let mut params = Vec::new();
+        fingerprint_insert(stmt, &mut key, &mut params);
+        if let Some(sql) = c.get(&key) {
+            return Ok(CompiledSql { sql, params });
+        }
+        let compiled = compile_insert_uncached(stmt)?;
+        c.insert(key, compiled.sql.clone());
+        return Ok(compiled);
+    }
+    compile_insert_uncached(stmt)
+}
+
+pub fn compile_update_cached(
+    stmt: &Update,
+    cache: Option<&SqlCompileCache>,
+) -> Result<CompiledSql> {
+    if let Some(c) = cache {
+        let mut key = String::with_capacity(96);
+        let mut params = Vec::new();
+        fingerprint_update(stmt, &mut key, &mut params);
+        if let Some(sql) = c.get(&key) {
+            return Ok(CompiledSql { sql, params });
+        }
+        let compiled = compile_update_uncached(stmt)?;
+        c.insert(key, compiled.sql.clone());
+        return Ok(compiled);
+    }
+    compile_update_uncached(stmt)
+}
+
+pub fn compile_delete_cached(
+    stmt: &Delete,
+    cache: Option<&SqlCompileCache>,
+) -> Result<CompiledSql> {
+    if let Some(c) = cache {
+        let mut key = String::with_capacity(96);
+        let mut params = Vec::new();
+        fingerprint_delete(stmt, &mut key, &mut params);
+        if let Some(sql) = c.get(&key) {
+            return Ok(CompiledSql { sql, params });
+        }
+        let compiled = compile_delete_uncached(stmt)?;
+        c.insert(key, compiled.sql.clone());
+        return Ok(compiled);
+    }
+    compile_delete_uncached(stmt)
+}
+
+fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
+    let dialect = SqliteDialect;
+    let mut sql = String::with_capacity(128);
+    let mut params = Vec::new();
+
+    sql.push_str("SELECT ");
+    if stmt.distinct {
+        sql.push_str("DISTINCT ");
+    }
+    for (idx, col) in stmt.columns.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        write_expr(&dialect, col, &mut sql, &mut params);
+    }
+
+    // Determine FROM tables (explicit from_tables + any table names referenced in columns/where/group/order)
+    let mut from_names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in &stmt.from_tables {
+        if seen.insert(t.name().to_string()) {
+            from_names.push(t.name().to_string());
+        }
+    }
+    if from_names.is_empty() {
+        let mut inferred = Vec::new();
+        for c in &stmt.columns {
+            collect_expr_tables(c, &mut inferred);
+        }
+        for w in &stmt.where_clauses {
+            collect_expr_tables(w, &mut inferred);
+        }
+        let joined_names: HashSet<&str> = stmt.joins.iter().map(|j| j.table.name()).collect();
+        for name in inferred {
+            if !joined_names.contains(name.as_str()) && seen.insert(name.clone()) {
+                from_names.push(name);
+            }
+        }
+    }
+
+    if !from_names.is_empty() {
+        sql.push_str(" FROM ");
+        for (idx, name) in from_names.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.quote_ident(name));
+        }
+    }
+
+    for join in &stmt.joins {
+        if join.is_outer {
+            sql.push_str(" LEFT OUTER JOIN ");
+        } else {
+            sql.push_str(" INNER JOIN ");
+        }
+        sql.push_str(&dialect.quote_ident(join.table.name()));
+        sql.push_str(" ON ");
+        write_expr(&dialect, &join.on_clause, &mut sql, &mut params);
+    }
+
+    if !stmt.where_clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        for (idx, w) in stmt.where_clauses.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(" AND ");
+            }
+            if stmt.where_clauses.len() > 1 && needs_parens(w) {
+                sql.push('(');
+                write_expr(&dialect, w, &mut sql, &mut params);
+                sql.push(')');
+            } else {
+                write_expr(&dialect, w, &mut sql, &mut params);
+            }
+        }
+    }
+
+    if !stmt.group_by.is_empty() {
+        sql.push_str(" GROUP BY ");
+        for (idx, g) in stmt.group_by.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            write_expr(&dialect, g, &mut sql, &mut params);
+        }
+    }
+
+    if !stmt.having.is_empty() {
+        sql.push_str(" HAVING ");
+        for (idx, h) in stmt.having.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(" AND ");
+            }
+            write_expr(&dialect, h, &mut sql, &mut params);
+        }
+    }
+
+    if !stmt.order_by.is_empty() {
+        sql.push_str(" ORDER BY ");
+        for (idx, o) in stmt.order_by.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            write_expr(&dialect, o, &mut sql, &mut params);
+        }
+    }
+
+    if let Some(limit) = stmt.limit {
+        sql.push_str(" LIMIT ");
+        sql.push_str(&dialect.placeholder(params.len() + 1));
+        params.push(SqlValue::Integer(limit));
+    }
+
+    if let Some(offset) = stmt.offset {
+        if stmt.limit.is_none() {
+            // SQLite requires LIMIT before OFFSET
+            sql.push_str(" LIMIT -1");
+        }
+        sql.push_str(" OFFSET ");
+        sql.push_str(&dialect.placeholder(params.len() + 1));
+        params.push(SqlValue::Integer(offset));
+    }
+
+    Ok(CompiledSql { sql, params })
+}
+
+fn compile_insert_uncached(stmt: &Insert) -> Result<CompiledSql> {
+    let dialect = SqliteDialect;
+    let pairs = stmt.values.as_ref().ok_or_else(|| {
+        RustyAlchemyError::Argument(
+            "Insert statement has no values(); pass values(...) or execute(insert(table), rows)"
+                .to_string(),
+        )
+    })?;
+
+    let mut sql = String::with_capacity(128);
+    let mut params = Vec::with_capacity(pairs.len());
+
+    sql.push_str("INSERT INTO ");
+    sql.push_str(&dialect.quote_ident(stmt.table.name()));
+
+    if pairs.is_empty() {
+        sql.push_str(" DEFAULT VALUES");
+    } else {
+        sql.push_str(" (");
+        for (idx, (col, _)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.quote_ident(col));
+        }
+        sql.push_str(") VALUES (");
+        for (idx, (_, val_expr)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            write_expr(&dialect, val_expr, &mut sql, &mut params);
+        }
+        sql.push(')');
+    }
+
+    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    Ok(CompiledSql { sql, params })
+}
+
+pub fn compile_insert_batch_sql(table: &crate::schema::Table, col_names: &[String], returning: &[ExprNode]) -> String {
+    let dialect = SqliteDialect;
+    let mut sql = String::with_capacity(128);
+    sql.push_str("INSERT INTO ");
+    sql.push_str(&dialect.quote_ident(table.name()));
+    if col_names.is_empty() {
+        sql.push_str(" DEFAULT VALUES");
+    } else {
+        sql.push_str(" (");
+        for (idx, col) in col_names.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.quote_ident(col));
+        }
+        sql.push_str(") VALUES (");
+        for idx in 0..col_names.len() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.placeholder(idx + 1));
+        }
+        sql.push(')');
+    }
+    let mut dummy_params = Vec::new();
+    append_returning(&dialect, returning, &mut sql, &mut dummy_params);
+    sql
+}
+
+fn compile_update_uncached(stmt: &Update) -> Result<CompiledSql> {
+    if stmt.values.is_empty() {
+        return Err(RustyAlchemyError::Argument(
+            "Update statement requires at least one column in .values(...)".to_string(),
+        ));
+    }
+    let dialect = SqliteDialect;
+    let mut sql = String::with_capacity(128);
+    let mut params = Vec::new();
+
+    sql.push_str("UPDATE ");
+    sql.push_str(&dialect.quote_ident(stmt.table.name()));
+    sql.push_str(" SET ");
+
+    for (idx, (col, val_expr)) in stmt.values.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&dialect.quote_ident(col));
+        sql.push_str(" = ");
+        write_expr(&dialect, val_expr, &mut sql, &mut params);
+    }
+
+    if !stmt.where_clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        for (idx, w) in stmt.where_clauses.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(" AND ");
+            }
+            write_expr(&dialect, w, &mut sql, &mut params);
+        }
+    }
+
+    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    Ok(CompiledSql { sql, params })
+}
+
+fn compile_delete_uncached(stmt: &Delete) -> Result<CompiledSql> {
+    let dialect = SqliteDialect;
+    let mut sql = String::with_capacity(96);
+    let mut params = Vec::new();
+
+    sql.push_str("DELETE FROM ");
+    sql.push_str(&dialect.quote_ident(stmt.table.name()));
+
+    if !stmt.where_clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        for (idx, w) in stmt.where_clauses.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(" AND ");
+            }
+            write_expr(&dialect, w, &mut sql, &mut params);
+        }
+    }
+
+    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    Ok(CompiledSql { sql, params })
+}
+
+fn append_returning(
+    dialect: &SqliteDialect,
+    returning: &[ExprNode],
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    if !returning.is_empty() && dialect.supports_returning() {
+        sql.push_str(" RETURNING ");
+        for (idx, col) in returning.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            write_expr(dialect, col, sql, params);
+        }
+    }
+}
+
+fn write_expr(
+    dialect: &SqliteDialect,
+    node: &ExprNode,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    match node {
+        ExprNode::Column(c) => {
+            if let Some(t) = &c.table {
+                sql.push_str(&dialect.quote_ident(t));
+                sql.push('.');
+            }
+            sql.push_str(&dialect.quote_ident(&c.column));
+        }
+        ExprNode::Literal(val) => {
+            sql.push_str(&dialect.placeholder(params.len() + 1));
+            params.push(val.clone());
+        }
+        ExprNode::Binary { left, op, right } => {
+            let wrap_l = matches!(
+                left.as_ref(),
+                ExprNode::Binary {
+                    op: BinaryOp::Or | BinaryOp::And,
+                    ..
+                }
+            ) && matches!(op, BinaryOp::And | BinaryOp::Or);
+            let wrap_r = matches!(
+                right.as_ref(),
+                ExprNode::Binary {
+                    op: BinaryOp::Or | BinaryOp::And,
+                    ..
+                }
+            ) && matches!(op, BinaryOp::And | BinaryOp::Or);
+
+            if wrap_l {
+                sql.push('(');
+            }
+            write_expr(dialect, left, sql, params);
+            if wrap_l {
+                sql.push(')');
+            }
+
+            sql.push(' ');
+            sql.push_str(op.as_sql());
+            sql.push(' ');
+
+            if wrap_r {
+                sql.push('(');
+            }
+            write_expr(dialect, right, sql, params);
+            if wrap_r {
+                sql.push(')');
+            }
+        }
+        ExprNode::Unary { op, expr } => match op {
+            UnaryOp::Not => {
+                sql.push_str("NOT (");
+                write_expr(dialect, expr, sql, params);
+                sql.push(')');
+            }
+            UnaryOp::IsNull => {
+                write_expr(dialect, expr, sql, params);
+                sql.push_str(" IS NULL");
+            }
+            UnaryOp::IsNotNull => {
+                write_expr(dialect, expr, sql, params);
+                sql.push_str(" IS NOT NULL");
+            }
+        },
+        ExprNode::InList {
+            expr,
+            items,
+            negated,
+        } => {
+            if items.is_empty() {
+                sql.push_str(if *negated { "1 = 1" } else { "1 != 1" });
+            } else {
+                write_expr(dialect, expr, sql, params);
+                sql.push_str(if *negated { " NOT IN (" } else { " IN (" });
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    write_expr(dialect, item, sql, params);
+                }
+                sql.push(')');
+            }
+        }
+        ExprNode::Between { expr, low, high } => {
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(" BETWEEN ");
+            write_expr(dialect, low, sql, params);
+            sql.push_str(" AND ");
+            write_expr(dialect, high, sql, params);
+        }
+        ExprNode::LikeEscape {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => {
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(if *negated { " NOT LIKE " } else { " LIKE " });
+            write_expr(dialect, pattern, sql, params);
+            sql.push_str(&format!(" ESCAPE '{escape}'"));
+        }
+        ExprNode::ILike { expr, pattern } => {
+            sql.push_str("LOWER(");
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(") LIKE LOWER(");
+            write_expr(dialect, pattern, sql, params);
+            sql.push(')');
+        }
+        ExprNode::Function {
+            name,
+            args,
+            distinct,
+        } => {
+            sql.push_str(name);
+            sql.push('(');
+            if args.is_empty() && name == "COUNT" {
+                sql.push('*');
+            } else {
+                if *distinct {
+                    sql.push_str("DISTINCT ");
+                }
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    write_expr(dialect, arg, sql, params);
+                }
+            }
+            sql.push(')');
+        }
+        ExprNode::OrderBy { expr, dir } => {
+            write_expr(dialect, expr, sql, params);
+            match dir {
+                OrderDir::Asc => sql.push_str(" ASC"),
+                OrderDir::Desc => sql.push_str(" DESC"),
+            }
+        }
+        ExprNode::Alias { expr, alias } => {
+            write_expr(dialect, expr, sql, params);
+            sql.push_str(" AS ");
+            sql.push_str(&dialect.quote_ident(alias));
+        }
+        ExprNode::Raw(raw) => {
+            sql.push_str(raw);
+        }
+    }
+}
+
+fn needs_parens(node: &ExprNode) -> bool {
+    matches!(
+        node,
+        ExprNode::Binary {
+            op: BinaryOp::Or,
+            ..
+        }
+    )
+}
+
+fn collect_expr_tables(node: &ExprNode, out: &mut Vec<String>) {
+    match node {
+        ExprNode::Column(c) => {
+            if let Some(t) = &c.table {
+                out.push(t.clone());
+            }
+        }
+        ExprNode::Binary { left, right, .. } => {
+            collect_expr_tables(left, out);
+            collect_expr_tables(right, out);
+        }
+        ExprNode::Unary { expr, .. }
+        | ExprNode::OrderBy { expr, .. }
+        | ExprNode::Alias { expr, .. } => collect_expr_tables(expr, out),
+        ExprNode::InList { expr, items, .. } => {
+            collect_expr_tables(expr, out);
+            for i in items {
+                collect_expr_tables(i, out);
+            }
+        }
+        ExprNode::Between { expr, low, high } => {
+            collect_expr_tables(expr, out);
+            collect_expr_tables(low, out);
+            collect_expr_tables(high, out);
+        }
+        ExprNode::LikeEscape { expr, pattern, .. } | ExprNode::ILike { expr, pattern } => {
+            collect_expr_tables(expr, out);
+            collect_expr_tables(pattern, out);
+        }
+        ExprNode::Function { args, .. } => {
+            for a in args {
+                collect_expr_tables(a, out);
+            }
+        }
+        ExprNode::Literal(_) | ExprNode::Raw(_) => {}
+    }
+}
+
+// Structural key fingerprinting: ignores literal values while preserving structure & exact bind order.
+fn fingerprint_expr(node: &ExprNode, key: &mut String, params: &mut Vec<SqlValue>) {
+    match node {
+        ExprNode::Column(c) => {
+            key.push('C');
+            if let Some(t) = &c.table {
+                key.push_str(t);
+                key.push('.');
+            }
+            key.push_str(&c.column);
+            key.push(';');
+        }
+        ExprNode::Literal(v) => {
+            key.push('P');
+            params.push(v.clone());
+        }
+        ExprNode::Binary { left, op, right } => {
+            key.push('B');
+            key.push_str(op.as_sql());
+            key.push('(');
+            fingerprint_expr(left, key, params);
+            key.push(',');
+            fingerprint_expr(right, key, params);
+            key.push(')');
+        }
+        ExprNode::Unary { op, expr } => {
+            key.push('U');
+            match op {
+                UnaryOp::Not => key.push('!'),
+                UnaryOp::IsNull => key.push('0'),
+                UnaryOp::IsNotNull => key.push('1'),
+            }
+            key.push('(');
+            fingerprint_expr(expr, key, params);
+            key.push(')');
+        }
+        ExprNode::InList {
+            expr,
+            items,
+            negated,
+        } => {
+            key.push_str(if *negated { "NI" } else { "IN" });
+            key.push_str(&items.len().to_string());
+            key.push('(');
+            fingerprint_expr(expr, key, params);
+            for item in items {
+                key.push(',');
+                fingerprint_expr(item, key, params);
+            }
+            key.push(')');
+        }
+        ExprNode::Between { expr, low, high } => {
+            key.push_str("BW(");
+            fingerprint_expr(expr, key, params);
+            key.push(',');
+            fingerprint_expr(low, key, params);
+            key.push(',');
+            fingerprint_expr(high, key, params);
+            key.push(')');
+        }
+        ExprNode::LikeEscape {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => {
+            key.push_str(if *negated { "NL" } else { "LK" });
+            key.push(*escape);
+            key.push('(');
+            fingerprint_expr(expr, key, params);
+            key.push(',');
+            fingerprint_expr(pattern, key, params);
+            key.push(')');
+        }
+        ExprNode::ILike { expr, pattern } => {
+            key.push_str("ILK(");
+            fingerprint_expr(expr, key, params);
+            key.push(',');
+            fingerprint_expr(pattern, key, params);
+            key.push(')');
+        }
+        ExprNode::Function {
+            name,
+            args,
+            distinct,
+        } => {
+            key.push('F');
+            key.push_str(name);
+            if *distinct {
+                key.push('D');
+            }
+            key.push('(');
+            for (idx, a) in args.iter().enumerate() {
+                if idx > 0 {
+                    key.push(',');
+                }
+                fingerprint_expr(a, key, params);
+            }
+            key.push(')');
+        }
+        ExprNode::OrderBy { expr, dir } => {
+            key.push_str(match dir {
+                OrderDir::Asc => "OA(",
+                OrderDir::Desc => "OD(",
+            });
+            fingerprint_expr(expr, key, params);
+            key.push(')');
+        }
+        ExprNode::Alias { expr, alias } => {
+            key.push_str("AL(");
+            fingerprint_expr(expr, key, params);
+            key.push(':');
+            key.push_str(alias);
+            key.push(')');
+        }
+        ExprNode::Raw(r) => {
+            key.push_str("R{");
+            key.push_str(r);
+            key.push('}');
+        }
+    }
+}
+
+fn fingerprint_select(stmt: &Select, key: &mut String, params: &mut Vec<SqlValue>) {
+    key.push_str(if stmt.distinct { "SD|" } else { "S|" });
+    for c in &stmt.columns {
+        fingerprint_expr(c, key, params);
+    }
+    key.push_str("|F:");
+    for t in &stmt.from_tables {
+        key.push_str(t.name());
+        key.push(',');
+    }
+    key.push_str("|J:");
+    for j in &stmt.joins {
+        key.push_str(if j.is_outer { "L:" } else { "I:" });
+        key.push_str(j.table.name());
+        key.push('(');
+        fingerprint_expr(&j.on_clause, key, params);
+        key.push(')');
+    }
+    key.push_str("|W:");
+    for w in &stmt.where_clauses {
+        fingerprint_expr(w, key, params);
+    }
+    key.push_str("|G:");
+    for g in &stmt.group_by {
+        fingerprint_expr(g, key, params);
+    }
+    key.push_str("|H:");
+    for h in &stmt.having {
+        fingerprint_expr(h, key, params);
+    }
+    key.push_str("|O:");
+    for o in &stmt.order_by {
+        fingerprint_expr(o, key, params);
+    }
+    if let Some(limit) = stmt.limit {
+        key.push_str("|L");
+        params.push(SqlValue::Integer(limit));
+    }
+    if let Some(offset) = stmt.offset {
+        key.push_str("|OF");
+        params.push(SqlValue::Integer(offset));
+    }
+}
+
+fn fingerprint_insert(stmt: &Insert, key: &mut String, params: &mut Vec<SqlValue>) {
+    key.push_str("INS|");
+    key.push_str(stmt.table.name());
+    key.push('|');
+    if let Some(pairs) = &stmt.values {
+        for (col, val) in pairs {
+            key.push_str(col);
+            key.push('=');
+            fingerprint_expr(val, key, params);
+            key.push(',');
+        }
+    }
+    key.push_str("|R:");
+    for r in &stmt.returning {
+        fingerprint_expr(r, key, params);
+    }
+}
+
+fn fingerprint_update(stmt: &Update, key: &mut String, params: &mut Vec<SqlValue>) {
+    key.push_str("UPD|");
+    key.push_str(stmt.table.name());
+    key.push('|');
+    for (col, val) in &stmt.values {
+        key.push_str(col);
+        key.push('=');
+        fingerprint_expr(val, key, params);
+        key.push(',');
+    }
+    key.push_str("|W:");
+    for w in &stmt.where_clauses {
+        fingerprint_expr(w, key, params);
+    }
+    key.push_str("|R:");
+    for r in &stmt.returning {
+        fingerprint_expr(r, key, params);
+    }
+}
+
+fn fingerprint_delete(stmt: &Delete, key: &mut String, params: &mut Vec<SqlValue>) {
+    key.push_str("DEL|");
+    key.push_str(stmt.table.name());
+    key.push_str("|W:");
+    for w in &stmt.where_clauses {
+        fingerprint_expr(w, key, params);
+    }
+    key.push_str("|R:");
+    for r in &stmt.returning {
+        fingerprint_expr(r, key, params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+
+    use super::*;
+    use crate::schema::{Column, ColumnDef, DataType, Table, TableDef};
+    use crate::sql::ColumnRef;
+
+    fn sample_users_table() -> Table {
+        let id = Column {
+            def: Arc::new(RwLock::new(ColumnDef {
+                name: "id".into(),
+                data_type: DataType::Integer,
+                primary_key: true,
+                autoincrement: true,
+                nullable: false,
+                unique: false,
+                index: false,
+                default: None,
+                server_default: None,
+                foreign_key: None,
+                table_name: Some("users".into()),
+                table_def: None,
+            })),
+        };
+        let name = Column {
+            def: Arc::new(RwLock::new(ColumnDef {
+                name: "name".into(),
+                data_type: DataType::String(Some(50)),
+                primary_key: false,
+                autoincrement: false,
+                nullable: false,
+                unique: false,
+                index: true,
+                default: None,
+                server_default: None,
+                foreign_key: None,
+                table_name: Some("users".into()),
+                table_def: None,
+            })),
+        };
+        Table {
+            inner: Arc::new(TableDef {
+                name: "users".into(),
+                columns: vec![id, name],
+            }),
+        }
+    }
+
+    #[test]
+    fn compiler_cache_reuses_sql_and_extracts_new_params() {
+        let table = sample_users_table();
+        let cache = SqlCompileCache::default();
+
+        let make_select = |name: &str| Select {
+            columns: vec![
+                ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "id".into(),
+                }),
+                ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "name".into(),
+                }),
+            ],
+            from_tables: vec![table.clone()],
+            referenced_tables: vec![],
+            joins: vec![],
+            where_clauses: vec![ExprNode::Binary {
+                left: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "name".into(),
+                })),
+                op: BinaryOp::Eq,
+                right: Box::new(ExprNode::Literal(SqlValue::Text(name.into()))),
+            }],
+            group_by: vec![],
+            having: vec![],
+            order_by: vec![],
+            limit: Some(10),
+            offset: None,
+            distinct: false,
+            includes: vec![],
+            orm_model: None,
+        };
+
+        let first = compile_select_cached(&make_select("Alice"), Some(&cache)).unwrap();
+        let second = compile_select_cached(&make_select("Bob"), Some(&cache)).unwrap();
+
+        assert_eq!(first.sql, second.sql);
+        assert_eq!(
+            first.params,
+            vec![SqlValue::Text("Alice".into()), SqlValue::Integer(10)]
+        );
+        assert_eq!(
+            second.params,
+            vec![SqlValue::Text("Bob".into()), SqlValue::Integer(10)]
+        );
+        let (hits, misses, entries) = cache.stats();
+        assert_eq!((hits, misses, entries), (1, 1, 1));
+    }
+
+    #[test]
+    fn handles_empty_in_list_safely() {
+        let table = sample_users_table();
+        let stmt = Select {
+            columns: vec![ExprNode::Column(ColumnRef {
+                table: Some("users".into()),
+                column: "id".into(),
+            })],
+            from_tables: vec![table],
+            referenced_tables: vec![],
+            joins: vec![],
+            where_clauses: vec![ExprNode::InList {
+                expr: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "id".into(),
+                })),
+                items: vec![],
+                negated: false,
+            }],
+            group_by: vec![],
+            having: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+            distinct: false,
+            includes: vec![],
+            orm_model: None,
+        };
+        let compiled = compile_select_cached(&stmt, None).unwrap();
+        assert!(compiled.sql.contains("WHERE 1 != 1"));
+    }
+}
