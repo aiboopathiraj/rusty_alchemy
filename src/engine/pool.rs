@@ -162,7 +162,10 @@ impl ConnectionPool {
                     }
 
                     let wait_res = inner.available.wait_until(&mut state, deadline);
-                    if wait_res.timed_out() && state.idle.is_empty() && state.checked_out >= max_total {
+                    if wait_res.timed_out()
+                        && state.idle.is_empty()
+                        && state.checked_out >= max_total
+                    {
                         return Err(RustyAlchemyError::Operational(format!(
                             "QueuePool limit of size {} overflow {} reached, connection timed out",
                             inner.config.pool_size, inner.config.max_overflow
@@ -194,7 +197,10 @@ impl ConnectionPool {
         match self {
             Self::Memory(inner) => {
                 let state = inner.state.lock();
-                (usize::from(state.conn.is_some()), usize::from(state.checked_out))
+                (
+                    usize::from(state.conn.is_some()),
+                    usize::from(state.checked_out),
+                )
             }
             Self::File(inner) => {
                 let state = inner.state.lock();
@@ -327,10 +333,8 @@ mod tests {
 
     #[test]
     fn file_pool_rolls_back_dirty_transaction_on_return() {
-        let tmp = std::env::temp_dir().join(format!(
-            "rusty_alchemy_pool_test_{}.db",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("rusty_alchemy_pool_test_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let pool = ConnectionPool::new(
             &SqliteTarget::File(tmp.clone()),

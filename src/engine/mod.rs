@@ -14,8 +14,8 @@ use crate::error::{Result, RustyAlchemyError};
 use crate::result::QueryResult;
 use crate::sql::cache::SqlCompileCache;
 use crate::sql::compiler::{
-    compile_delete_cached, compile_insert_batch_sql, compile_insert_cached,
-    compile_select_cached, compile_update_cached,
+    compile_delete_cached, compile_insert_batch_sql, compile_insert_cached, compile_select_cached,
+    compile_update_cached,
 };
 use crate::sql::stmt::{Delete, Insert, Select, Update};
 use crate::sql::ExprNode;
@@ -141,12 +141,7 @@ impl Engine {
     }
 
     #[pyo3(signature = (sql, rows))]
-    pub fn executemany(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        rows: &Bound<'_, PyAny>,
-    ) -> PyResult<i64> {
+    pub fn executemany(&self, py: Python<'_>, sql: &str, rows: &Bound<'_, PyAny>) -> PyResult<i64> {
         let mut conn = self.connect(py)?;
         conn.begin(py)?;
         match conn.executemany(py, sql, rows) {
@@ -254,9 +249,8 @@ impl Connection {
 
         let inner = self.inner.clone();
         let has_returning = !ins.returning.is_empty();
-        let result = py.detach(|| {
-            execute_insert_batch_raw(&inner, &sql, &batch_values, has_returning)
-        })?;
+        let result =
+            py.detach(|| execute_insert_batch_raw(&inner, &sql, &batch_values, has_returning))?;
         Ok(result)
     }
 }
@@ -478,12 +472,7 @@ impl Connection {
     }
 
     #[pyo3(signature = (sql, rows))]
-    pub fn executemany(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        rows: &Bound<'_, PyAny>,
-    ) -> PyResult<i64> {
+    pub fn executemany(&self, py: Python<'_>, sql: &str, rows: &Bound<'_, PyAny>) -> PyResult<i64> {
         let mut parsed_rows = Vec::new();
         if let Ok(list) = rows.cast::<PyList>() {
             parsed_rows.reserve(list.len());
@@ -604,7 +593,11 @@ pub fn execute_raw_sql(
         return Ok(QueryResult::empty(affected as i64, lastrowid));
     }
 
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
+    let columns: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     let mut rows_vec = Vec::new();
     let collect_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Vec<SqlValue>> {
@@ -653,7 +646,9 @@ pub fn execute_raw_sql(
     } else {
         conn.changes() as i64
     };
-    Ok(QueryResult::with_rows(columns, rows_vec, affected, lastrowid))
+    Ok(QueryResult::with_rows(
+        columns, rows_vec, affected, lastrowid,
+    ))
 }
 
 pub fn execute_many_raw(
@@ -728,7 +723,11 @@ pub fn execute_insert_batch_raw(
     }
 
     let col_count = stmt.column_count();
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
+    let columns: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let mut out_rows = Vec::with_capacity(rows.len());
 
     for row_vals in rows {
@@ -746,5 +745,7 @@ pub fn execute_insert_batch_raw(
     let last_id = conn.last_insert_rowid();
     let lastrowid = if last_id > 0 { Some(last_id) } else { None };
     let affected = out_rows.len() as i64;
-    Ok(QueryResult::with_rows(columns, out_rows, affected, lastrowid))
+    Ok(QueryResult::with_rows(
+        columns, out_rows, affected, lastrowid,
+    ))
 }

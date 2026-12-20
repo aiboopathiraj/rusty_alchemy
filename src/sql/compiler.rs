@@ -251,7 +251,11 @@ fn compile_insert_uncached(stmt: &Insert) -> Result<CompiledSql> {
     Ok(CompiledSql { sql, params })
 }
 
-pub fn compile_insert_batch_sql(table: &crate::schema::Table, col_names: &[String], returning: &[ExprNode]) -> String {
+pub fn compile_insert_batch_sql(
+    table: &crate::schema::Table,
+    col_names: &[String],
+    returning: &[ExprNode],
+) -> String {
     let dialect = SqliteDialect;
     let mut sql = String::with_capacity(128);
     sql.push_str("INSERT INTO ");

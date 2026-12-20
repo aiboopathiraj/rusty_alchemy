@@ -1,4 +1,4 @@
-from rusty_alchemy import exc, types
+from rusty_alchemy import exc, orm, types
 from rusty_alchemy._core import (
     Column,
     Connection,
@@ -29,6 +29,8 @@ from rusty_alchemy._core import (
     text,
     update,
 )
+from rusty_alchemy.compat import DeclarativeBase, Mapped, Session, mapped_column
+from rusty_alchemy.db import Database, ModelScalarResult, selectinload
 from rusty_alchemy.exc import (
     ArgumentError,
     DatabaseError,
@@ -39,6 +41,7 @@ from rusty_alchemy.exc import (
     ProgrammingError,
     SQLAlchemyError,
 )
+from rusty_alchemy.model import Field, Model, relationship
 from rusty_alchemy.types import (
     JSON,
     BigInteger,
@@ -63,11 +66,14 @@ __all__ = [
     "Boolean",
     "Column",
     "Connection",
+    "Database",
     "DatabaseError",
     "DateTime",
+    "DeclarativeBase",
     "Delete",
     "Engine",
     "Expr",
+    "Field",
     "Float",
     "ForeignKey",
     "Insert",
@@ -75,8 +81,11 @@ __all__ = [
     "IntegrityError",
     "JSON",
     "LargeBinary",
+    "Mapped",
     "MappingResult",
     "MetaData",
+    "Model",
+    "ModelScalarResult",
     "MultipleResultsFound",
     "NoResultFound",
     "OperationalError",
@@ -86,6 +95,7 @@ __all__ = [
     "SQLAlchemyError",
     "ScalarResult",
     "Select",
+    "Session",
     "String",
     "Table",
     "Text",
@@ -100,9 +110,13 @@ __all__ = [
     "func",
     "insert",
     "literal",
+    "mapped_column",
     "not_",
     "or_",
+    "orm",
+    "relationship",
     "select",
+    "selectinload",
     "text",
     "types",
     "update",

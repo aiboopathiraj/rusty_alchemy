@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import weakref
+from typing import Any, Iterator, Sequence, TypeVar
+
+from rusty_alchemy._core import (
+    Connection,
+    Delete,
+    Engine,
+    Insert,
+    Result,
+    Select,
+    Update,
+    create_engine,
+    delete,
+    func,
+    insert,
+    select,
+    update,
+)
+from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
+from rusty_alchemy.model import Model, RelationshipAttr
+
+M = TypeVar("M", bound=Model)
+
+
+class ModelScalarResult:
+    """Typed scalar result holding Rust-hydrated Model instances."""
+
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def all(self) -> list[Any]:
+        return list(self._items)
+
+    def first(self) -> Any | None:
+        return self._items[0] if self._items else None
+
+    def one(self) -> Any:
+        if not self._items:
+            raise NoResultFound("No row was found when one was required")
+        if len(self._items) > 1:
+            raise MultipleResultsFound(
+                f"Multiple rows ({len(self._items)}) were found when one was required"
+            )
+        return self._items[0]
+
+    def one_or_none(self) -> Any | None:
+        if not self._items:
+            return None
+        if len(self._items) > 1:
+            raise MultipleResultsFound(
+                f"Multiple rows ({len(self._items)}) were found when one or none was required"
+            )
+        return self._items[0]
+
+
+def _normalize_includes(include: Any) -> list[str]:
+    if not include:
+        return []
+    if isinstance(include, (str, RelationshipAttr)):
+        include = [include]
+    names: list[str] = []
+    for item in include:
+        if isinstance(item, str):
+            names.append(item)
+        elif isinstance(item, RelationshipAttr):
+            names.append(item.name)
+        else:
+            raise ArgumentError(f"Invalid include() target: {item!r}")
+    return names
+
+
+class Database:
+    """High-level, Python-DX-first database interface backed by Rust Engine & hydrator."""
+
+    def __init__(
+        self,
+        url: str = "sqlite:///:memory:",
+        *,
+        echo: bool = False,
+        pool_size: int = 5,
+        max_overflow: int = 10,
+        foreign_keys: bool = True,
+        wal_mode: bool = True,
+    ) -> None:
+        self.engine: Engine = create_engine(
+            url,
+            echo=echo,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            foreign_keys=foreign_keys,
+            wal_mode=wal_mode,
+        )
+        self._closed = False
+        self._tx_conn_var: contextvars.ContextVar[Connection | None] = contextvars.ContextVar(
+            f"ra_tx_{id(self)}", default=None
+        )
+
+    @classmethod
+    def memory(cls, *, echo: bool = False) -> Database:
+        return cls("sqlite:///:memory:", echo=echo)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def connect(self) -> Connection:
+        return self.engine.connect()
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        existing = self._tx_conn_var.get()
+        if existing is not None:
+            sp = existing.begin_nested()
+            try:
+                yield existing
+            except BaseException:
+                existing.rollback_savepoint(sp)
+                raise
+            else:
+                existing.release_savepoint(sp)
+            return
+
+        with self.engine.begin() as conn:
+            token = self._tx_conn_var.set(conn)
+            try:
+                yield conn
+            finally:
+                self._tx_conn_var.reset(token)
+
+    def create_tables(self, *models: type[Model], checkfirst: bool = True) -> None:
+        if models:
+            for model in models:
+                model.__table__.create(self.engine, checkfirst=checkfirst)
+            return
+        Model.metadata.create_all(self.engine, checkfirst=checkfirst)
+
+    def drop_tables(self, *models: type[Model], checkfirst: bool = True) -> None:
+        if models:
+            for model in reversed(models):
+                model.__table__.drop(self.engine, checkfirst=checkfirst)
+            return
+        Model.metadata.drop_all(self.engine, checkfirst=checkfirst)
+
+    def execute(self, target: Any, params: Any = None) -> Result:
+        active = self._tx_conn_var.get()
+        if active is not None:
+            return active.execute(target, params)
+        return self.engine.execute(target, params)
+
+    def scalars(self, stmt: Select | Any) -> ModelScalarResult | Any:
+        orm_model = getattr(stmt, "_orm_model", None)
+        res = self.execute(stmt)
+        if orm_model is None:
+            return res.scalars()
+
+        instances = res.hydrate_models(
+            orm_model,
+            bool_cols=orm_model.__ra_bool_cols__,
+            json_cols=orm_model.__ra_json_cols__,
+            datetime_cols=orm_model.__ra_datetime_cols__,
+            db_ref=weakref.ref(self),
+        )
+        includes = getattr(stmt, "_includes", [])
+        if includes and instances:
+            self._eager_load_includes(orm_model, instances, includes)
+        return ModelScalarResult(instances)
+
+    def _eager_load_includes(
+        self,
+        model_cls: type[Model],
+        instances: list[Any],
+        includes: list[str],
+    ) -> None:
+        for rel_name in includes:
+            rel_attr = model_cls.__ra_relationships__.get(rel_name)
+            if rel_attr is None:
+                raise ArgumentError(
+                    f"Model '{model_cls.__name__}' has no relationship '{rel_name}'"
+                )
+            target_cls, local_col, remote_col, is_many = rel_attr.resolve_link()
+            key_values = []
+            seen_keys = set()
+            for inst in instances:
+                val = inst.__dict__.get(local_col)
+                if val is not None and val not in seen_keys:
+                    seen_keys.add(val)
+                    key_values.append(val)
+
+            if not key_values:
+                for inst in instances:
+                    inst.__dict__[rel_name] = [] if is_many else None
+                continue
+
+            remote_column = target_cls.__ra_columns__[remote_col]
+            loaded = self.scalars(select(target_cls).where(remote_column.in_(key_values))).all()
+
+            if is_many:
+                grouped: dict[Any, list[Any]] = {}
+                for child in loaded:
+                    fk_val = child.__dict__.get(remote_col)
+                    grouped.setdefault(fk_val, []).append(child)
+                for inst in instances:
+                    children = grouped.get(inst.__dict__.get(local_col), [])
+                    inst.__dict__[rel_name] = children
+                    if rel_attr.info.back_populates:
+                        bp = rel_attr.info.back_populates
+                        for ch in children:
+                            ch.__dict__[bp] = inst
+            else:
+                by_key: dict[Any, Any] = {
+                    parent.__dict__.get(remote_col): parent for parent in loaded
+                }
+                for inst in instances:
+                    inst.__dict__[rel_name] = by_key.get(inst.__dict__.get(local_col))
+
+    def save(self, instance: M) -> M:
+        cls = instance.__class__
+        pk_col = cls.__ra_pk_col__
+        table = cls.__table__
+        pk_val = instance.__dict__.get(pk_col) if pk_col else None
+        db_weak = weakref.ref(self)
+
+        with self.transaction():
+            if pk_col is not None and pk_val is not None:
+                update_data = {
+                    k: instance.__dict__.get(k)
+                    for k in cls.__ra_columns__
+                    if k != pk_col
+                }
+                if update_data:
+                    upd_res = self.execute(
+                        update(table)
+                        .where(cls.__ra_columns__[pk_col] == pk_val)
+                        .values(update_data)
+                    )
+                    if upd_res.rowcount == 0:
+                        self._insert_single_instance(instance)
+                else:
+                    exists = self.execute(
+                        select(cls.__ra_columns__[pk_col]).where(
+                            cls.__ra_columns__[pk_col] == pk_val
+                        )
+                    ).first()
+                    if exists is None:
+                        self._insert_single_instance(instance)
+            else:
+                self._insert_single_instance(instance)
+
+            instance.__dict__["_ra_db"] = db_weak
+            self._cascade_pending_children(instance)
+        return instance
+
+    def _insert_single_instance(self, instance: Model) -> None:
+        cls = instance.__class__
+        pk_col = cls.__ra_pk_col__
+        table = cls.__table__
+        payload: dict[str, Any] = {}
+        for col_name in cls.__ra_columns__:
+            val = instance.__dict__.get(col_name)
+            if col_name == pk_col and val is None:
+                continue
+            payload[col_name] = val
+
+        if pk_col is not None:
+            res = self.execute(insert(table).values(payload).returning(cls.__ra_columns__[pk_col]))
+            new_pk = res.scalar_one()
+            instance.__dict__[pk_col] = new_pk
+        else:
+            self.execute(insert(table).values(payload))
+
+    def _cascade_pending_children(self, instance: Model) -> None:
+        cls = instance.__class__
+        for rel_name, rel_attr in cls.__ra_relationships__.items():
+            if not rel_attr.is_many:
+                continue
+            children = instance.__dict__.get(rel_name)
+            if not children:
+                continue
+            target_cls, local_col, remote_col, _ = rel_attr.resolve_link()
+            parent_key = instance.__dict__.get(local_col)
+            pending_insert: list[Model] = []
+            target_pk = target_cls.__ra_pk_col__
+            for child in children:
+                if parent_key is not None:
+                    child.__dict__[remote_col] = parent_key
+                if target_pk and child.__dict__.get(target_pk) is None:
+                    pending_insert.append(child)
+                else:
+                    self.save(child)
+            if pending_insert:
+                self.save_all(pending_insert)
+
+    def save_all(self, instances: Sequence[M]) -> list[M]:
+        items = list(instances)
+        if not items:
+            return items
+
+        db_weak = weakref.ref(self)
+        with self.transaction():
+            # Group inserts by model class for single-pass Rust batch insert
+            by_cls_insert: dict[type[Model], list[Model]] = {}
+            updates: list[Model] = []
+
+            for inst in items:
+                cls = inst.__class__
+                pk_col = cls.__ra_pk_col__
+                if pk_col is None or inst.__dict__.get(pk_col) is None:
+                    by_cls_insert.setdefault(cls, []).append(inst)
+                else:
+                    updates.append(inst)
+
+            for cls, group in by_cls_insert.items():
+                pk_col = cls.__ra_pk_col__
+                if pk_col is None:
+                    insert_cols = list(cls.__ra_columns__.keys())
+                    rows = [{c: inst.__dict__.get(c) for c in insert_cols} for inst in group]
+                    self.execute(insert(cls.__table__), rows)
+                    for inst in group:
+                        inst.__dict__["_ra_db"] = db_weak
+                        self._cascade_pending_children(inst)
+                else:
+                    insert_cols = [c for c in cls.__ra_columns__ if c != pk_col]
+                    rows = [{c: inst.__dict__.get(c) for c in insert_cols} for inst in group]
+                    pk_values = self.execute(
+                        insert(cls.__table__).returning(cls.__ra_columns__[pk_col]),
+                        rows,
+                    ).scalars().all()
+                    for inst, pk_val in zip(group, pk_values):
+                        inst.__dict__[pk_col] = pk_val
+                        inst.__dict__["_ra_db"] = db_weak
+                        self._cascade_pending_children(inst)
+
+            for inst in updates:
+                self.save(inst)
+
+        return items
+
+    def get(
+        self,
+        model_cls: type[M],
+        pk: Any,
+        *,
+        include: Any = None,
+    ) -> M | None:
+        pk_col = model_cls.__ra_pk_col__
+        if pk_col is None:
+            raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
+        stmt = select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk)
+        inc_names = _normalize_includes(include)
+        if inc_names:
+            stmt = stmt.include(*inc_names)
+        return self.scalars(stmt).first()
+
+    def _build_model_select(
+        self,
+        model_cls: type[M],
+        *,
+        include: Any = None,
+        order_by: Any = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        filters: dict[str, Any],
+    ) -> Select:
+        stmt = select(model_cls)
+        for col_name, val in filters.items():
+            col = model_cls.__ra_columns__.get(col_name)
+            if col is None:
+                raise ArgumentError(
+                    f"Unknown column '{col_name}' on model '{model_cls.__name__}'"
+                )
+            stmt = stmt.where(col == val)
+        inc_names = _normalize_includes(include)
+        if inc_names:
+            stmt = stmt.include(*inc_names)
+        if order_by is not None:
+            if isinstance(order_by, (list, tuple)):
+                stmt = stmt.order_by(*order_by)
+            else:
+                stmt = stmt.order_by(order_by)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        if offset is not None:
+            stmt = stmt.offset(offset)
+        return stmt
+
+    def find(
+        self,
+        model_cls: type[M],
+        *,
+        include: Any = None,
+        order_by: Any = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        **filters: Any,
+    ) -> list[M]:
+        stmt = self._build_model_select(
+            model_cls,
+            include=include,
+            order_by=order_by,
+            limit=limit,
+            offset=offset,
+            filters=filters,
+        )
+        return self.scalars(stmt).all()
+
+    def find_one(
+        self,
+        model_cls: type[M],
+        *,
+        include: Any = None,
+        **filters: Any,
+    ) -> M | None:
+        stmt = self._build_model_select(
+            model_cls,
+            include=include,
+            limit=2,
+            filters=filters,
+        )
+        return self.scalars(stmt).one_or_none()
+
+    def one(
+        self,
+        model_cls: type[M],
+        *,
+        include: Any = None,
+        **filters: Any,
+    ) -> M:
+        stmt = self._build_model_select(
+            model_cls,
+            include=include,
+            limit=2,
+            filters=filters,
+        )
+        return self.scalars(stmt).one()
+
+    def all(
+        self,
+        model_cls: type[M],
+        *,
+        include: Any = None,
+        order_by: Any = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> list[M]:
+        return self.find(
+            model_cls,
+            include=include,
+            order_by=order_by,
+            limit=limit,
+            offset=offset,
+        )
+
+    def count(self, model_cls: type[Model], **filters: Any) -> int:
+        stmt = select(func.count()).select_from(model_cls)
+        for col_name, val in filters.items():
+            col = model_cls.__ra_columns__.get(col_name)
+            if col is None:
+                raise ArgumentError(
+                    f"Unknown column '{col_name}' on model '{model_cls.__name__}'"
+                )
+            stmt = stmt.where(col == val)
+        return int(self.execute(stmt).scalar_one())
+
+    def delete(self, target: Model | Delete) -> int:
+        if isinstance(target, Delete):
+            return int(self.execute(target).rowcount)
+        if isinstance(target, Model):
+            cls = target.__class__
+            pk_col = cls.__ra_pk_col__
+            if pk_col is None:
+                raise ArgumentError(f"Model '{cls.__name__}' does not define a primary_key")
+            pk_val = target.__dict__.get(pk_col)
+            if pk_val is None:
+                return 0
+            res = self.execute(
+                delete(cls.__table__).where(cls.__ra_columns__[pk_col] == pk_val)
+            )
+            return int(res.rowcount)
+        raise ArgumentError(f"delete() expected a Model instance or Delete statement, got {target!r}")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.engine.dispose()
+
+    def __enter__(self) -> Database:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+def selectinload(*relations: Any) -> tuple[str, ...]:
+    """SQLAlchemy-style option marker returning relation names for Select.include()."""
+    return tuple(_normalize_includes(relations))
+
+
+__all__ = [
+    "Database",
+    "ModelScalarResult",
+    "selectinload",
+]

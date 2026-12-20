@@ -1,6 +1,8 @@
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
+};
 use pyo3::IntoPyObjectExt;
 use rusqlite::types::{ToSqlOutput, Value as RusqliteValue, ValueRef};
 use rusqlite::ToSql;
@@ -61,11 +63,21 @@ impl SqlValue {
             let b: Vec<u8> = obj.extract()?;
             return Ok(SqlValue::Blob(b));
         }
-        // Support datetime / date / UUID / Decimal cleanly via Python fallback methods
+        // Support datetime / date / time via isoformat()
         if let Ok(iso) = obj.call_method0("isoformat") {
             if let Ok(s) = iso.extract::<String>() {
                 return Ok(SqlValue::Text(s));
             }
+        }
+        // Support dict / list for JSON columns
+        if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyList>() {
+            let py = obj.py();
+            let dumped = py.import("json")?.call_method1("dumps", (obj,))?;
+            return Ok(SqlValue::Text(dumped.extract::<String>()?));
+        }
+        // Support UUID
+        if obj.get_type().name().is_ok_and(|n| n == "UUID") {
+            return Ok(SqlValue::Text(obj.str()?.extract::<String>()?));
         }
         Err(PyTypeError::new_err(format!(
             "Unsupported SQL parameter type: {}",

@@ -533,10 +533,9 @@ impl FuncNamespace {
 
     pub fn __getattr__(&self, name: &str) -> PyResult<SqlFunction> {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(RustyAlchemyError::Argument(format!(
-                "Invalid SQL function name '{name}'"
-            ))
-            .into());
+            return Err(
+                RustyAlchemyError::Argument(format!("Invalid SQL function name '{name}'")).into(),
+            );
         }
         Ok(SqlFunction {
             name: name.to_string(),

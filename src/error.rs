@@ -56,15 +56,10 @@ impl From<rusqlite::Error> for RustyAlchemyError {
                 RustyAlchemyError::MultipleResultsFound("More than one row returned".to_string())
             }
             rusqlite::Error::SqliteFailure(ffi_err, detail) => {
-                let msg = detail
-                    .clone()
-                    .unwrap_or_else(|| err.to_string());
+                let msg = detail.clone().unwrap_or_else(|| err.to_string());
                 match ffi_err.code {
-                    rusqlite::ErrorCode::ConstraintViolation => {
-                        RustyAlchemyError::Integrity(msg)
-                    }
-                    rusqlite::ErrorCode::ApiMisuse
-                    | rusqlite::ErrorCode::SchemaChanged => {
+                    rusqlite::ErrorCode::ConstraintViolation => RustyAlchemyError::Integrity(msg),
+                    rusqlite::ErrorCode::ApiMisuse | rusqlite::ErrorCode::SchemaChanged => {
                         RustyAlchemyError::Programming(msg)
                     }
                     _ => {
@@ -85,11 +80,9 @@ impl From<rusqlite::Error> for RustyAlchemyError {
             rusqlite::Error::InvalidParameterName(name) => {
                 RustyAlchemyError::Argument(format!("Invalid SQL parameter name: {name}"))
             }
-            rusqlite::Error::InvalidParameterCount(expected, got) => {
-                RustyAlchemyError::Argument(format!(
-                    "SQL parameter count mismatch: expected {expected}, got {got}"
-                ))
-            }
+            rusqlite::Error::InvalidParameterCount(expected, got) => RustyAlchemyError::Argument(
+                format!("SQL parameter count mismatch: expected {expected}, got {got}"),
+            ),
             rusqlite::Error::SqlInputError { msg, sql, .. } => {
                 RustyAlchemyError::Programming(format!("{msg} in SQL: {sql}"))
             }
@@ -107,6 +100,9 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ProgrammingError", py.get_type::<ProgrammingError>())?;
     m.add("ArgumentError", py.get_type::<ArgumentError>())?;
     m.add("NoResultFound", py.get_type::<NoResultFound>())?;
-    m.add("MultipleResultsFound", py.get_type::<MultipleResultsFound>())?;
+    m.add(
+        "MultipleResultsFound",
+        py.get_type::<MultipleResultsFound>(),
+    )?;
     Ok(())
 }

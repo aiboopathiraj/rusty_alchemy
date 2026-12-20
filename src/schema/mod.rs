@@ -212,11 +212,7 @@ pub fn extract_data_type(obj: &Bound<'_, PyAny>) -> PyResult<DataType> {
             return Ok(dt);
         }
     }
-    Err(RustyAlchemyError::Argument(format!(
-        "Invalid column type: {}",
-        obj.repr()?
-    ))
-    .into())
+    Err(RustyAlchemyError::Argument(format!("Invalid column type: {}", obj.repr()?)).into())
 }
 
 #[pymethods]
@@ -601,7 +597,12 @@ impl Table {
     }
 
     #[pyo3(signature = (bind, *, checkfirst=true))]
-    pub fn create(&self, py: Python<'_>, bind: &Bound<'_, PyAny>, checkfirst: bool) -> PyResult<()> {
+    pub fn create(
+        &self,
+        py: Python<'_>,
+        bind: &Bound<'_, PyAny>,
+        checkfirst: bool,
+    ) -> PyResult<()> {
         let stmts = ddl::compile_create_table(self, checkfirst);
         exec_ddl_statements(py, bind, &stmts)
     }
@@ -698,11 +699,7 @@ impl MetaData {
     }
 }
 
-fn exec_ddl_statements(
-    py: Python<'_>,
-    bind: &Bound<'_, PyAny>,
-    stmts: &[String],
-) -> PyResult<()> {
+fn exec_ddl_statements(py: Python<'_>, bind: &Bound<'_, PyAny>, stmts: &[String]) -> PyResult<()> {
     if stmts.is_empty() {
         return Ok(());
     }
@@ -731,10 +728,10 @@ fn exec_ddl_statements(
     if let Ok(engine_attr) = bind.getattr("engine") {
         return exec_ddl_statements(py, &engine_attr, stmts);
     }
-    Err(RustyAlchemyError::Argument(
-        "bind must be an Engine, Connection, or Database".to_string(),
+    Err(
+        RustyAlchemyError::Argument("bind must be an Engine, Connection, or Database".to_string())
+            .into(),
     )
-    .into())
 }
 
 fn topo_sort_tables(tables: &[Table]) -> Vec<Table> {
@@ -776,7 +773,14 @@ fn topo_sort_tables(tables: &[Table]) -> Vec<Table> {
     }
 
     for i in 0..tables.len() {
-        dfs(i, tables, &name_to_idx, &mut visited, &mut visiting, &mut result);
+        dfs(
+            i,
+            tables,
+            &name_to_idx,
+            &mut visited,
+            &mut visiting,
+            &mut result,
+        );
     }
     result
 }

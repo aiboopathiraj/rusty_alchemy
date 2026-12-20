@@ -1,6 +1,7 @@
 pub mod dialect;
 pub mod engine;
 pub mod error;
+pub mod hydrator;
 pub mod result;
 pub mod schema;
 pub mod sql;

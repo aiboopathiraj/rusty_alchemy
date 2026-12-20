@@ -245,6 +245,33 @@ impl Select {
         Ok(next)
     }
 
+    #[pyo3(signature = (*opts))]
+    pub fn options(&self, opts: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let mut next = self.clone();
+        for opt in opts.iter() {
+            if let Ok(name) = opt.extract::<String>() {
+                next.includes.push(name);
+            } else if let Ok(tuple) = opt.cast::<PyTuple>() {
+                for item in tuple.iter() {
+                    if let Ok(n) = item.extract::<String>() {
+                        next.includes.push(n);
+                    } else if let Ok(name_attr) = item.getattr("name") {
+                        next.includes.push(name_attr.extract::<String>()?);
+                    }
+                }
+            } else if let Ok(name_attr) = opt.getattr("name") {
+                next.includes.push(name_attr.extract::<String>()?);
+            } else {
+                return Err(RustyAlchemyError::Argument(format!(
+                    "Invalid options() argument: {}",
+                    opt.repr()?
+                ))
+                .into());
+            }
+        }
+        Ok(next)
+    }
+
     #[getter]
     pub fn _orm_model(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.orm_model.as_ref().map(|m| m.clone_ref(py))

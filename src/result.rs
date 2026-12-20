@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySlice, PyString, PyTuple};
 
 use crate::error::RustyAlchemyError;
+use crate::hydrator::{hydrate_model_instances, HydrationFlags};
 use crate::value::SqlValue;
 
 #[pyclass(name = "Row", module = "rusty_alchemy._core")]
@@ -57,7 +58,9 @@ impl Row {
             if let Some(pos) = self.columns.iter().position(|c| c == name) {
                 return self.values[pos].to_py(py);
             }
-            return Err(PyKeyError::new_err(format!("Column '{name}' not found in Row")));
+            return Err(PyKeyError::new_err(format!(
+                "Column '{name}' not found in Row"
+            )));
         }
         Err(PyTypeError::new_err(
             "Row indices must be integers, slices, or column name strings",
@@ -319,6 +322,36 @@ impl QueryResult {
             }
             out.push(PyTuple::new(py, items)?);
         }
+        self.pos = self.rows.len();
+        Ok(out)
+    }
+
+    #[pyo3(signature = (model_cls, bool_cols=None, json_cols=None, datetime_cols=None, db_ref=None))]
+    pub fn hydrate_models(
+        &mut self,
+        py: Python<'_>,
+        model_cls: &Bound<'_, PyAny>,
+        bool_cols: Option<Vec<bool>>,
+        json_cols: Option<Vec<bool>>,
+        datetime_cols: Option<Vec<bool>>,
+        db_ref: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let b_flags = bool_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
+        let j_flags = json_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
+        let dt_flags = datetime_cols.unwrap_or_else(|| vec![false; self.columns.len()]);
+        let slice = &self.rows[self.pos..];
+        let out = hydrate_model_instances(
+            py,
+            model_cls,
+            &self.columns,
+            slice,
+            HydrationFlags {
+                bool_cols: &b_flags,
+                json_cols: &j_flags,
+                datetime_cols: &dt_flags,
+            },
+            db_ref,
+        )?;
         self.pos = self.rows.len();
         Ok(out)
     }
