@@ -99,10 +99,10 @@ Measured via [`benches/compare_sqlalchemy.py`](benches/compare_sqlalchemy.py) on
 
 | Benchmark | SQLAlchemy 2.1.10 | `rusty_alchemy` | Speedup |
 | :--- | ---: | ---: | ---: |
-| Core bulk insert (10,000 rows) | 43.75 ms | 23.72 ms | **1.84x** |
-| Core `SELECT` fetch-all (10,000 tuples) | 37.95 ms | 11.79 ms | **3.22x** |
-| ORM `scalars(select(User)).all()` (10,000 models) | 93.56 ms | 20.90 ms | **4.48x** |
-| 1,000 repeated filtered queries (compile cache) | 345.72 ms | 38.79 ms | **8.91x** |
+| Core bulk insert (10,000 rows) | 31.67 ms | 16.94 ms | **1.87x** |
+| Core `SELECT` fetch-all (10,000 tuples) | 33.32 ms | 9.31 ms | **3.58x** |
+| ORM `scalars(select(User)).all()` (10,000 models) | 74.52 ms | 14.59 ms | **5.11x** |
+| 1,000 repeated filtered queries (compile cache) | 277.47 ms | 28.04 ms | **9.90x** |
 
 ---
 
