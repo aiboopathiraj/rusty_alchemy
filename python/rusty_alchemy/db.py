@@ -482,6 +482,18 @@ class Database:
             stmt = stmt.where(col == val)
         return int(self.execute(stmt).scalar_one())
 
+    def paginate(
+        self,
+        stmt_or_model: Any,
+        *,
+        page: int = 1,
+        per_page: int = 20,
+        **filters: Any,
+    ) -> Any:
+        from rusty_alchemy.ext.fastapi import paginate
+
+        return paginate(self, stmt_or_model, page=page, per_page=per_page, **filters)
+
     def delete(self, target: Model | Delete) -> int:
         if isinstance(target, Delete):
             return int(self.execute(target).rowcount)

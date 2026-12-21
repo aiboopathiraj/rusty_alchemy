@@ -1132,6 +1132,17 @@ class Model(metaclass=ModelMeta):
                     out[rel_name] = None
         return out
 
+    def model_dump(
+        self,
+        *,
+        exclude_none: bool = False,
+        include_relationships: bool = False,
+    ) -> dict[str, Any]:
+        return self.to_dict(
+            exclude_none=exclude_none,
+            include_relationships=include_relationships,
+        )
+
     @classmethod
     def from_dict(cls, data: typing.Mapping[str, Any]) -> Any:
         cols = cls.__ra_columns__

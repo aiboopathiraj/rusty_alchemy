@@ -491,6 +491,18 @@ class AsyncDatabase:
     async def count(self, model_cls: type[Model], **filters: Any) -> int:
         return await self._run(self._db.count, model_cls, **filters)
 
+    async def paginate(
+        self,
+        stmt_or_model: Any,
+        *,
+        page: int = 1,
+        per_page: int = 20,
+        **filters: Any,
+    ) -> Any:
+        return await self._run(
+            self._db.paginate, stmt_or_model, page=page, per_page=per_page, **filters
+        )
+
     async def delete(self, target: Any) -> int:
         return await self._run(self._db.delete, target)
 
