@@ -4,6 +4,60 @@ use crate::error::{Result, RustyAlchemyError};
 use crate::schema::{ColumnDef, Index, Table};
 use crate::value::SqlValue;
 
+pub fn compile_column_definition(
+    dialect: &dyn Dialect,
+    col: &ColumnDef,
+    single_pk: bool,
+    single_pk_auto: bool,
+) -> String {
+    let mut line = format!(
+        "{} {}",
+        dialect.quote_ident(&col.name),
+        col.data_type.to_sqlite_sql()
+    );
+
+    if col.primary_key && single_pk {
+        line.push_str(" PRIMARY KEY");
+        if single_pk_auto {
+            line.push_str(" AUTOINCREMENT");
+        }
+    }
+
+    if !col.nullable && !(col.primary_key && single_pk) {
+        line.push_str(" NOT NULL");
+    }
+
+    if col.unique && !(col.primary_key && single_pk) {
+        line.push_str(" UNIQUE");
+    }
+
+    if let Some(sd) = &col.server_default {
+        line.push_str(&format!(" DEFAULT ({sd})"));
+    } else if let Some(def) = &col.default {
+        if let Some(lit) = format_default_literal(def) {
+            line.push_str(&format!(" DEFAULT {lit}"));
+        }
+    }
+
+    if let Some(fk) = &col.foreign_key {
+        if let Some((ref_table, ref_col)) = fk.target_parts() {
+            line.push_str(&format!(
+                " REFERENCES {} ({})",
+                dialect.quote_ident(ref_table),
+                dialect.quote_ident(ref_col)
+            ));
+            if let Some(ondelete) = &fk.ondelete {
+                line.push_str(&format!(" ON DELETE {ondelete}"));
+            }
+            if let Some(onupdate) = &fk.onupdate {
+                line.push_str(&format!(" ON UPDATE {onupdate}"));
+            }
+        }
+    }
+
+    line
+}
+
 pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
     let dialect = SqliteDialect;
     let cols = table.column_defs();
@@ -21,52 +75,12 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
     let mut index_stmts = Vec::new();
 
     for col in &cols {
-        let mut line = format!(
-            "{} {}",
-            dialect.quote_ident(&col.name),
-            col.data_type.to_sqlite_sql()
-        );
-
-        if col.primary_key && pk_cols.len() == 1 {
-            line.push_str(" PRIMARY KEY");
-            if single_pk_auto {
-                line.push_str(" AUTOINCREMENT");
-            }
-        }
-
-        if !col.nullable && !(col.primary_key && pk_cols.len() == 1) {
-            line.push_str(" NOT NULL");
-        }
-
-        if col.unique && !(col.primary_key && pk_cols.len() == 1) {
-            line.push_str(" UNIQUE");
-        }
-
-        if let Some(sd) = &col.server_default {
-            line.push_str(&format!(" DEFAULT ({sd})"));
-        } else if let Some(def) = &col.default {
-            if let Some(lit) = format_default_literal(def) {
-                line.push_str(&format!(" DEFAULT {lit}"));
-            }
-        }
-
-        if let Some(fk) = &col.foreign_key {
-            if let Some((ref_table, ref_col)) = fk.target_parts() {
-                line.push_str(&format!(
-                    " REFERENCES {} ({})",
-                    dialect.quote_ident(ref_table),
-                    dialect.quote_ident(ref_col)
-                ));
-                if let Some(ondelete) = &fk.ondelete {
-                    line.push_str(&format!(" ON DELETE {ondelete}"));
-                }
-                if let Some(onupdate) = &fk.onupdate {
-                    line.push_str(&format!(" ON UPDATE {onupdate}"));
-                }
-            }
-        }
-
-        defs.push(line);
+        defs.push(compile_column_definition(
+            &dialect,
+            col,
+            pk_cols.len() == 1,
+            single_pk_auto,
+        ));
 
         if col.index && !col.unique && !col.primary_key {
             let idx_name = format!("ix_{}_{}", table.name(), col.name);

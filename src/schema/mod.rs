@@ -394,6 +394,11 @@ impl Column {
     }
 
     #[getter]
+    pub fn autoincrement(&self) -> bool {
+        self.def.read().autoincrement
+    }
+
+    #[getter]
     pub fn nullable(&self) -> bool {
         self.def.read().nullable
     }
@@ -409,8 +414,37 @@ impl Column {
     }
 
     #[getter]
+    pub fn sql_type(&self) -> String {
+        self.def.read().data_type.to_sqlite_sql().to_string()
+    }
+
+    #[getter]
+    pub fn server_default(&self) -> Option<String> {
+        self.def.read().server_default.clone()
+    }
+
+    #[getter]
+    pub fn default(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.def.read().default {
+            Some(v) => v.to_py(py),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[getter]
     pub fn foreign_key(&self) -> Option<ForeignKey> {
         self.def.read().foreign_key.clone()
+    }
+
+    #[pyo3(signature = (single_pk=false, single_pk_auto=false))]
+    pub fn ddl_clause(&self, single_pk: bool, single_pk_auto: bool) -> String {
+        let d = self.def.read();
+        ddl::compile_column_definition(
+            &crate::dialect::sqlite::SqliteDialect,
+            &d,
+            single_pk,
+            single_pk_auto,
+        )
     }
 
     pub fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -726,6 +760,11 @@ impl Table {
     pub fn drop(&self, py: Python<'_>, bind: &Bound<'_, PyAny>, checkfirst: bool) -> PyResult<()> {
         let stmt = ddl::compile_drop_table(self, checkfirst);
         exec_ddl_statements(py, bind, &[stmt])
+    }
+
+    #[pyo3(signature = (checkfirst=true))]
+    pub fn create_sql(&self, checkfirst: bool) -> Vec<String> {
+        ddl::compile_create_table(self, checkfirst)
     }
 
     pub fn __repr__(&self) -> String {

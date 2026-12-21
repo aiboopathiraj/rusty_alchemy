@@ -33,6 +33,7 @@ class Index:
     def __init__(self, name: str, *columns: Column, unique: bool = False) -> None: ...
     def create(self, bind: Engine | Connection | Any, *, checkfirst: bool = True) -> None: ...
     def drop(self, bind: Engine | Connection | Any, *, checkfirst: bool = True) -> None: ...
+    def create_sql(self, checkfirst: bool = True) -> list[str]: ...
 
 class Expr:
     def __eq__(self, other: object) -> Expr: ...  # type: ignore[override]
@@ -75,10 +76,15 @@ class Column:
     name: str
     table_name: str | None
     primary_key: bool
+    autoincrement: bool
     nullable: bool
     unique: bool
     index: bool
+    sql_type: str
+    server_default: str | None
+    default: Any
     foreign_key: ForeignKey | None
+    def ddl_clause(self, single_pk: bool = False, single_pk_auto: bool = False) -> str: ...
     def __init__(
         self,
         name: str,
@@ -141,6 +147,7 @@ class Table:
     def __init__(self, name: str, metadata: MetaData | None, *columns: Column | Index) -> None: ...
     def create(self, bind: Engine | Connection | Any, *, checkfirst: bool = True) -> None: ...
     def drop(self, bind: Engine | Connection | Any, *, checkfirst: bool = True) -> None: ...
+    def create_sql(self, checkfirst: bool = True) -> list[str]: ...
 
 class AliasedTable:
     alias: str

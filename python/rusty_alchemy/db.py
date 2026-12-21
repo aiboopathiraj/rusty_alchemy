@@ -167,6 +167,12 @@ class Database:
             return
         Model.metadata.drop_all(self.engine, checkfirst=checkfirst)
 
+    def migrate(self, *models: type[Model], drop_extra: bool = False) -> Any:
+        from rusty_alchemy.migrate import migrate_schema
+
+        target: Any = models if models else Model.metadata
+        return migrate_schema(self, target, drop_extra=drop_extra)
+
     def execute(self, target: Any, params: Any = None) -> Result:
         active = self._tx_conn_var.get()
         if active is not None:

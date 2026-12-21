@@ -10,11 +10,52 @@ from typing import Any, TypeVar
 from rusty_alchemy._core import Connection, Engine, Result, create_engine
 from rusty_alchemy.compat import Session, _SessionModelResult
 from rusty_alchemy.db import Database, ModelScalarResult
+from rusty_alchemy.event import dispatch_session_event
 from rusty_alchemy.exc import ArgumentError
 from rusty_alchemy.model import Model
 
 M = TypeVar("M", bound=Model)
 T = TypeVar("T")
+
+
+class AsyncResultStream:
+    """Async iterator over rows, mappings, or hydrated models."""
+
+    def __init__(self, items: list[Any], *, chunk_size: int = 256) -> None:
+        self._items = items
+        self._chunk_size = chunk_size
+        self._idx = 0
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._idx >= len(self._items):
+            raise StopAsyncIteration
+        item = self._items[self._idx]
+        self._idx += 1
+        if self._idx % self._chunk_size == 0:
+            await asyncio.sleep(0)
+        return item
+
+    async def all(self) -> list[Any]:
+        rest = self._items[self._idx :]
+        self._idx = len(self._items)
+        return rest
+
+    async def first(self) -> Any | None:
+        if self._idx >= len(self._items):
+            return None
+        val = self._items[self._idx]
+        self._idx = len(self._items)
+        return val
+
+    async def partitions(self, size: int = 100) -> AsyncIterator[list[Any]]:
+        while self._idx < len(self._items):
+            batch = self._items[self._idx : self._idx + size]
+            self._idx += len(batch)
+            yield batch
+            await asyncio.sleep(0)
 
 
 class AsyncAttrs:
@@ -185,7 +226,7 @@ class AsyncSession:
         else:
             sync_bind = bind
 
-        self._session = Session(sync_bind)
+        self._session = Session(sync_bind, expire_on_commit=expire_on_commit)
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ra-async-sess")
 
@@ -206,16 +247,39 @@ class AsyncSession:
     async def delete(self, instance: Model) -> None:
         self._session.delete(instance)
 
-    async def get(self, model_cls: type[M], pk: Any) -> M | None:
+    async def get(self, model_cls: type[M], pk: Any, *, include: Any = None) -> M | None:
+        if include is not None:
+            from rusty_alchemy._core import select
+
+            pk_col = model_cls.__ra_pk_col__
+            if pk_col is None:
+                raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
+            stmt = select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk).include(include)
+            return (await self.scalars(stmt)).first()
         return await self._run(self._session.get, model_cls, pk)
+
+    async def run_sync(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        def _invoke() -> T:
+            conn = self._session._ensure_tx_conn()
+            return fn(conn, *args, **kwargs)
+
+        return await self._run(_invoke)
 
     async def execute(
         self, stmt: Any, params: Any = None
     ) -> _SessionModelResult | Result:
         return await self._run(self._session.execute, stmt, params)
 
+    async def stream(self, stmt: Any, params: Any = None) -> AsyncResultStream:
+        res = await self.execute(stmt, params)
+        return AsyncResultStream(res.all())
+
     async def scalars(self, stmt: Any) -> ModelScalarResult | Any:
         return await self._run(self._session.scalars, stmt)
+
+    async def stream_scalars(self, stmt: Any) -> AsyncResultStream:
+        res = await self.scalars(stmt)
+        return AsyncResultStream(res.all())
 
     async def scalar(self, stmt: Any, params: Any = None) -> Any:
         return await self._run(self._session.scalar, stmt, params)
@@ -327,7 +391,10 @@ class AsyncDatabase:
             wal_mode=wal_mode,
         )
         self._lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ra-async-db")
+        worker_count = max(4, min(pool_size, 16))
+        self._executor = ThreadPoolExecutor(
+            max_workers=worker_count, thread_name_prefix="ra-async-db"
+        )
 
     @classmethod
     def memory(cls, *, echo: bool = False) -> AsyncDatabase:
@@ -338,12 +405,28 @@ class AsyncDatabase:
         return self._db.engine
 
     async def _run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        async with self._lock:
-            loop = asyncio.get_running_loop()
-            ctx = contextvars.copy_context()
-            return await loop.run_in_executor(
-                self._executor, lambda: ctx.run(fn, *args, **kwargs)
-            )
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        # Only serialize on the asyncio lock when operating on a shared transaction connection
+        if self._db._tx_conn_var.get() is not None:
+            async with self._lock:
+                return await loop.run_in_executor(
+                    self._executor, lambda: ctx.run(fn, *args, **kwargs)
+                )
+        return await loop.run_in_executor(
+            self._executor, lambda: ctx.run(fn, *args, **kwargs)
+        )
+
+    async def migrate(self, *models: type[Model], drop_extra: bool = False) -> Any:
+        return await self._run(self._db.migrate, *models, drop_extra=drop_extra)
+
+    async def stream(self, target: Any, params: Any = None) -> AsyncResultStream:
+        res = await self.execute(target, params)
+        return AsyncResultStream(res.all())
+
+    async def stream_scalars(self, stmt: Any) -> AsyncResultStream:
+        res = await self.scalars(stmt)
+        return AsyncResultStream(res.all())
 
     async def create_tables(self, *models: type[Model], checkfirst: bool = True) -> None:
         await self._run(self._db.create_tables, *models, checkfirst=checkfirst)
@@ -443,11 +526,13 @@ class AsyncDatabase:
             await self._run(conn.rollback)
             await self._run(conn.close)
             self._db._tx_conn_var.reset(token)
+            dispatch_session_event("after_rollback", self)
             raise
         else:
             await self._run(conn.commit)
             await self._run(conn.close)
             self._db._tx_conn_var.reset(token)
+            dispatch_session_event("after_commit", self)
 
     async def close(self) -> None:
         try:
@@ -472,6 +557,7 @@ __all__ = [
     "AsyncConnection",
     "AsyncDatabase",
     "AsyncEngine",
+    "AsyncResultStream",
     "AsyncSession",
     "async_sessionmaker",
     "create_async_engine",

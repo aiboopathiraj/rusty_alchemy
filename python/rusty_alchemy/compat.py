@@ -83,7 +83,8 @@ class _SessionModelResult:
 class Session:
     """SQLAlchemy 2.0 compatible Session with identity map, dirty tracking, and Rust hydration."""
 
-    def __init__(self, bind: Engine | Database) -> None:
+    def __init__(self, bind: Engine | Database, *, expire_on_commit: bool = False) -> None:
+        self.expire_on_commit = expire_on_commit
         if isinstance(bind, Database):
             self._db = bind
             self.engine = bind.engine
@@ -443,6 +444,8 @@ class Session:
         self.flush()
         if self._conn is not None and self._conn.in_transaction:
             self._conn.commit()
+        if self.expire_on_commit:
+            self.expire_all()
         dispatch_session_event("after_commit", self)
 
     def rollback(self) -> None:
@@ -525,7 +528,8 @@ class sessionmaker:
         bind = local_kw.pop("bind", self.bind)
         if bind is None:
             raise ArgumentError("sessionmaker has no bind configured; pass bind=engine")
-        return self.class_(bind)
+        expire = local_kw.pop("expire_on_commit", self.expire_on_commit)
+        return self.class_(bind, expire_on_commit=expire)
 
 
 __all__ = [

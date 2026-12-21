@@ -84,3 +84,53 @@ def test_async_database_dx_and_rollback() -> None:
             assert Database is not None
 
     asyncio.run(_run())
+
+
+def test_async_concurrent_pool_and_streaming(tmp_path) -> None:
+    db_file = tmp_path / "async_concurrent.db"
+
+    async def _run() -> None:
+        async with AsyncDatabase(f"sqlite:///{db_file}", pool_size=4) as db:
+            await db.create_tables(AsyncNote)
+            await db.save_all(
+                [AsyncNote(title=f"Item {i}", body=f"Body {i}") for i in range(10)]
+            )
+
+            # Concurrent non-transactional queries via asyncio.gather
+            results = await asyncio.gather(
+                db.find(AsyncNote, title="Item 0"),
+                db.find(AsyncNote, title="Item 5"),
+                db.count(AsyncNote),
+            )
+            assert results[0][0].body == "Body 0"
+            assert results[1][0].body == "Body 5"
+            assert results[2] == 10
+
+            # Streaming async iterator & partitions
+            streamed: list[str] = []
+            async for note in await db.stream_scalars(
+                select(AsyncNote).order_by(AsyncNote.id.asc())
+            ):
+                streamed.append(note.title)
+            assert streamed == [f"Item {i}" for i in range(10)]
+
+            batched: list[int] = []
+            stream_res = await db.stream(select(AsyncNote.id).order_by(AsyncNote.id.asc()))
+            async for chunk in stream_res.partitions(4):
+                batched.append(len(chunk))
+            assert batched == [4, 4, 2]
+
+        async_engine = create_async_engine(f"sqlite:///{db_file}")
+        SessionLocal = async_sessionmaker(async_engine, expire_on_commit=True)
+        async with SessionLocal() as session:
+            titles: list[str] = []
+            async for row in await session.stream_scalars(
+                select(AsyncNote).order_by(AsyncNote.id.asc())
+            ):
+                titles.append(row.title)
+            assert len(titles) == 10
+            await session.run_sync(lambda conn: conn.execute("SELECT 1"))
+            await session.commit()
+        await async_engine.dispose()
+
+    asyncio.run(_run())

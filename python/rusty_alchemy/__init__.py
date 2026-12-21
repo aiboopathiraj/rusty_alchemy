@@ -1,4 +1,15 @@
-from rusty_alchemy import dialects, engine, event, exc, ext, orm, schema, sql, types
+from rusty_alchemy import (
+    dialects,
+    engine,
+    event,
+    exc,
+    ext,
+    migrate,
+    orm,
+    schema,
+    sql,
+    types,
+)
 from rusty_alchemy._core import (
     CTE,
     AliasedTable,
@@ -66,6 +77,7 @@ from rusty_alchemy.ext.asyncio import (
 )
 from rusty_alchemy.ext.hybrid import hybrid_method, hybrid_property
 from rusty_alchemy.inspection import inspect
+from rusty_alchemy.migrate import Migrator, Op, diff_schema, migrate_schema
 from rusty_alchemy.model import Field, Model, relationship
 from rusty_alchemy.orm.aliasing import aliased
 from rusty_alchemy.types import (
@@ -125,11 +137,13 @@ __all__ = [
     "Mapped",
     "MappingResult",
     "MetaData",
+    "Migrator",
     "Model",
     "ModelScalarResult",
     "MultipleResultsFound",
     "NoResultFound",
     "Numeric",
+    "Op",
     "OperationalError",
     "ProgrammingError",
     "Result",
@@ -158,6 +172,7 @@ __all__ = [
     "delete",
     "desc",
     "dialects",
+    "diff_schema",
     "distinct",
     "engine",
     "event",
@@ -174,6 +189,8 @@ __all__ = [
     "literal",
     "make_url",
     "mapped_column",
+    "migrate",
+    "migrate_schema",
     "not_",
     "null",
     "or_",

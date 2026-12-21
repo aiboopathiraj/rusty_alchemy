@@ -41,6 +41,9 @@ docs = [
     "mkdocs-material>=9.5",
 ]
 
+[project.scripts]
+rusty-alchemy = "rusty_alchemy.cli:main"
+
 [tool.maturin]
 python-source = "python"
 module-name = "rusty_alchemy._core"
