@@ -138,7 +138,8 @@ python benches/compare_sqlalchemy.py
 
 ## Documentation
 
-Full guides live in [`docs/`](docs/index.md):
+Full guides live in [`docs/`](docs/index.md), and runnable step-by-step projects live in [`examples/`](examples/README.md):
+- [Beginner Example Projects](docs/examples.md)
 - [Quickstart](docs/quickstart.md)
 - [Models & Fields](docs/models-and-fields.md)
 - [Queries & Expressions](docs/queries-and-expressions.md)

@@ -12,6 +12,7 @@ theme:
 nav:
   - Overview: index.md
   - Quickstart: quickstart.md
+  - Beginner Examples: examples.md
   - Models & Fields: models-and-fields.md
   - Queries & Expressions: queries-and-expressions.md
   - Relationships: relationships.md

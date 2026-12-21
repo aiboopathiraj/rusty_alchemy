@@ -72,4 +72,4 @@ jobs:
       - name: Run pytest
         run: pytest
       - name: Lint Python
-        run: ruff check python tests benches
+        run: ruff check python tests benches examples
