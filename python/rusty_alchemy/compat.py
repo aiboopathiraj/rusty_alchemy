@@ -5,8 +5,15 @@ import weakref
 from collections.abc import Iterator, Sequence
 from typing import Any, ClassVar, TypeVar
 
-from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, delete, insert, update
+from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, insert, update
+from rusty_alchemy._orm_sync import (
+    capture_rel_snapshot,
+    cascade_delete_instance,
+    eager_load_includes,
+    sync_instance_relationships,
+)
 from rusty_alchemy.db import Database, ModelScalarResult
+from rusty_alchemy.event import dispatch_orm_event, dispatch_session_event
 from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
 from rusty_alchemy.model import Field, Mapped, Model
 
@@ -95,6 +102,7 @@ class Session:
         self._deleted: list[Model] = []
         self._identity_map: dict[tuple[type[Model], Any], Model] = {}
         self._snapshots: dict[int, dict[str, Any]] = {}
+        self._rel_snapshots: dict[int, dict[str, tuple[tuple[int, Any], ...]]] = {}
         self._closed = False
 
     def _ensure_tx_conn(self) -> Connection:
@@ -144,7 +152,18 @@ class Session:
         self._snapshots[id(instance)] = {
             c: instance.__dict__.get(c) for c in cls.__ra_columns__
         }
+        self._rel_snapshots[id(instance)] = capture_rel_snapshot(instance)
         return instance
+
+    def _drop_tracked(self, instance: Model) -> None:
+        cls = instance.__class__
+        pk_col = cls.__ra_pk_col__
+        if pk_col is not None:
+            pk_val = instance.__dict__.get(pk_col)
+            if pk_val is not None:
+                self._identity_map.pop((cls, pk_val), None)
+        self._snapshots.pop(id(instance), None)
+        self._rel_snapshots.pop(id(instance), None)
 
     def add(self, instance: Model) -> None:
         if instance not in self._new:
@@ -174,7 +193,7 @@ class Session:
 
     def execute(self, stmt: Any, params: Any = None) -> _SessionModelResult | Result:
         # Flush pending writes before querying so reads see uncommitted session changes
-        if self._new or self._deleted or self._dirty_objects():
+        if self._new or self._deleted or self._dirty_objects() or self._rel_dirty_objects():
             self.flush()
 
         conn = self._ensure_tx_conn()
@@ -192,10 +211,19 @@ class Session:
             uuid_cols=orm_model.__ra_uuid_cols__,
             db_ref=weakref.ref(self._db),
         )
-        includes = getattr(stmt, "_includes", [])
-        if includes and instances:
-            self._db._eager_load_includes(orm_model, instances, includes)
         tracked = [self._track_loaded(inst) for inst in instances]
+        includes = getattr(stmt, "_includes", [])
+        if includes and tracked:
+            eager_load_includes(
+                conn,
+                orm_model,
+                tracked,
+                includes,
+                db_ref=weakref.ref(self._db),
+                track_fn=self._track_loaded,
+            )
+            for inst in tracked:
+                self._rel_snapshots[id(inst)] = capture_rel_snapshot(inst)
         return _SessionModelResult(tracked)
 
     def scalar(self, stmt: Any, params: Any = None) -> Any:
@@ -226,11 +254,96 @@ class Session:
                 dirty.append((obj, changes))
         return dirty
 
+    def _rel_dirty_objects(self) -> list[Model]:
+        dirty: list[Model] = []
+        for obj in list(self._identity_map.values()):
+            if obj in self._deleted:
+                continue
+            prev = self._rel_snapshots.get(id(obj), {})
+            curr = capture_rel_snapshot(obj)
+            if curr != prev:
+                dirty.append(obj)
+        return dirty
+
+    def _save_related_in_flush(
+        self,
+        conn: Connection,
+        instance: Model,
+        visited: set[int],
+        db_weak: weakref.ref[Database],
+    ) -> None:
+        if id(instance) in visited:
+            return
+        visited.add(id(instance))
+
+        cls = instance.__class__
+        pk_col = cls.__ra_pk_col__
+        pk_val = instance.__dict__.get(pk_col) if pk_col else None
+        key = (cls, pk_val) if (pk_col is not None and pk_val is not None) else None
+
+        if key is None or key not in self._identity_map:
+            dispatch_orm_event("before_insert", conn, instance)
+            payload = {
+                c: instance.__dict__.get(c)
+                for c in cls.__ra_columns__
+                if not (c == pk_col and instance.__dict__.get(c) is None)
+            }
+            if pk_col is not None and instance.__dict__.get(pk_col) is None:
+                new_pk = conn.execute(
+                    insert(cls.__table__)
+                    .values(payload)
+                    .returning(cls.__ra_columns__[pk_col])
+                ).scalar_one()
+                instance.__dict__[pk_col] = new_pk
+            else:
+                conn.execute(insert(cls.__table__).values(payload))
+            instance.__dict__["_ra_db"] = db_weak
+            self._track_loaded(instance)
+            dispatch_orm_event("after_insert", conn, instance)
+        else:
+            snap = self._snapshots.get(id(instance), {})
+            changes = {
+                c: instance.__dict__.get(c)
+                for c in cls.__ra_columns__
+                if c != pk_col and instance.__dict__.get(c) != snap.get(c)
+            }
+            if changes:
+                dispatch_orm_event("before_update", conn, instance)
+                changes = {
+                    c: instance.__dict__.get(c)
+                    for c in cls.__ra_columns__
+                    if c != pk_col and instance.__dict__.get(c) != snap.get(c)
+                }
+                conn.execute(
+                    update(cls.__table__)
+                    .where(cls.__ra_columns__[pk_col] == pk_val)
+                    .values(changes)
+                )
+                self._snapshots[id(instance)] = {
+                    c: instance.__dict__.get(c) for c in cls.__ra_columns__
+                }
+                dispatch_orm_event("after_update", conn, instance)
+
+        sync_instance_relationships(
+            conn,
+            instance,
+            db_ref=db_weak,
+            save_fn=lambda child: self._save_related_in_flush(conn, child, visited, db_weak),
+            delete_fn=lambda child: cascade_delete_instance(
+                conn, child, db_ref=db_weak, on_deleted_fn=self._drop_tracked
+            ),
+        )
+        self._rel_snapshots[id(instance)] = capture_rel_snapshot(instance)
+
     def flush(self) -> None:
-        if not self._new and not self._deleted and not self._dirty_objects():
+        dirty_cols = self._dirty_objects()
+        dirty_rels = self._rel_dirty_objects()
+        if not self._new and not self._deleted and not dirty_cols and not dirty_rels:
             return
         conn = self._ensure_tx_conn()
         db_weak = weakref.ref(self._db)
+        visited: set[int] = set()
+        inserted_objs: list[Model] = []
 
         # 1. Batch inserts grouped by model class
         if self._new:
@@ -241,6 +354,8 @@ class Session:
             for cls, group in by_cls.items():
                 pk_col = cls.__ra_pk_col__
                 if pk_col is not None and all(i.__dict__.get(pk_col) is None for i in group):
+                    for inst in group:
+                        dispatch_orm_event("before_insert", conn, inst)
                     insert_cols = [c for c in cls.__ra_columns__ if c != pk_col]
                     rows = [{c: i.__dict__.get(c) for c in insert_cols} for i in group]
                     pk_vals = conn.execute(
@@ -251,8 +366,12 @@ class Session:
                         inst.__dict__[pk_col] = pk_val
                         inst.__dict__["_ra_db"] = db_weak
                         self._track_loaded(inst)
+                        dispatch_orm_event("after_insert", conn, inst)
+                        visited.add(id(inst))
+                        inserted_objs.append(inst)
                 else:
                     for inst in group:
+                        dispatch_orm_event("before_insert", conn, inst)
                         payload = {
                             c: inst.__dict__.get(c)
                             for c in cls.__ra_columns__
@@ -269,42 +388,62 @@ class Session:
                             conn.execute(insert(cls.__table__).values(payload))
                         inst.__dict__["_ra_db"] = db_weak
                         self._track_loaded(inst)
+                        dispatch_orm_event("after_insert", conn, inst)
+                        visited.add(id(inst))
+                        inserted_objs.append(inst)
             self._new.clear()
 
         # 2. Dirty updates
-        for obj, changes in self._dirty_objects():
+        for obj, changes in dirty_cols:
             cls = obj.__class__
             pk_col = cls.__ra_pk_col__
             if pk_col is None:
                 continue
             pk_val = obj.__dict__.get(pk_col)
+            dispatch_orm_event("before_update", conn, obj)
+            snap = self._snapshots.get(id(obj), {})
+            final_changes = {
+                c: obj.__dict__.get(c)
+                for c in cls.__ra_columns__
+                if c != pk_col and obj.__dict__.get(c) != snap.get(c)
+            } or changes
             conn.execute(
                 update(cls.__table__)
                 .where(cls.__ra_columns__[pk_col] == pk_val)
-                .values(changes)
+                .values(final_changes)
             )
             self._snapshots[id(obj)] = {c: obj.__dict__.get(c) for c in cls.__ra_columns__}
+            dispatch_orm_event("after_update", conn, obj)
 
-        # 3. Deletes
+        # 3. Sync relationship additions, M2M links, and orphan deletes
+        rel_sync_targets = inserted_objs + [
+            obj for obj in dirty_rels if obj not in self._deleted
+        ]
+        for obj in rel_sync_targets:
+            sync_instance_relationships(
+                conn,
+                obj,
+                db_ref=db_weak,
+                save_fn=lambda child: self._save_related_in_flush(conn, child, visited, db_weak),
+                delete_fn=lambda child: cascade_delete_instance(
+                    conn, child, db_ref=db_weak, on_deleted_fn=self._drop_tracked
+                ),
+            )
+            self._rel_snapshots[id(obj)] = capture_rel_snapshot(obj)
+
+        # 4. Deletes
         if self._deleted:
             for obj in self._deleted:
-                cls = obj.__class__
-                pk_col = cls.__ra_pk_col__
-                if pk_col is None:
-                    continue
-                pk_val = obj.__dict__.get(pk_col)
-                if pk_val is not None:
-                    conn.execute(
-                        delete(cls.__table__).where(cls.__ra_columns__[pk_col] == pk_val)
-                    )
-                    self._identity_map.pop((cls, pk_val), None)
-                    self._snapshots.pop(id(obj), None)
+                cascade_delete_instance(
+                    conn, obj, db_ref=db_weak, on_deleted_fn=self._drop_tracked
+                )
             self._deleted.clear()
 
     def commit(self) -> None:
         self.flush()
         if self._conn is not None and self._conn.in_transaction:
             self._conn.commit()
+        dispatch_session_event("after_commit", self)
 
     def rollback(self) -> None:
         self._new.clear()
@@ -317,6 +456,7 @@ class Session:
             if snap:
                 for k, v in snap.items():
                     obj.__dict__[k] = v
+        dispatch_session_event("after_rollback", self)
 
     def refresh(self, instance: Model) -> None:
         cls = instance.__class__

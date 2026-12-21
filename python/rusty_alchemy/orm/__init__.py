@@ -3,6 +3,7 @@ from rusty_alchemy.db import joinedload, selectinload, subqueryload
 from rusty_alchemy.inspection import inspect
 from rusty_alchemy.model import Field, Model, relationship
 from rusty_alchemy.orm import exc
+from rusty_alchemy.orm.aliasing import aliased
 
 __all__ = [
     "DeclarativeBase",
@@ -10,6 +11,7 @@ __all__ = [
     "Mapped",
     "Model",
     "Session",
+    "aliased",
     "exc",
     "inspect",
     "joinedload",

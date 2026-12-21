@@ -16,3 +16,10 @@ You can migrate incrementally—`rusty_alchemy` includes SQLAlchemy 2.0 compatib
 | Factories | `sessionmaker` / `async_sessionmaker` | `Database` / `AsyncDatabase` | `sessionmaker` / `async_sessionmaker` |
 | Introspect | `inspect(engine)` | `inspect(db)` | `inspect(engine)` |
 | After close | `DetachedInstanceError` | Plain attributes stay readable | Plain attributes stay readable |
+| Upserts | `sqlalchemy.dialects.sqlite.insert` | `rusty_alchemy.dialects.sqlite.insert` | `dialects.sqlite.insert` |
+| CTEs & Windows | `.cte()` / `.over()` | `.cte()` / `.over()` | `.cte()` / `.over()` |
+| Aliases | `orm.aliased` | `orm.aliased` / `aliased` | `aliased` |
+| Many-to-Many | `relationship(secondary=...)` | `relationship(secondary=...)` | `relationship(secondary=...)` |
+| Cascades | `cascade="all, delete-orphan"` | `cascade="all, delete-orphan"` | `cascade="all, delete-orphan"` |
+| Hybrids | `sqlalchemy.ext.hybrid.hybrid_property` | `rusty_alchemy.ext.hybrid.hybrid_property` | `hybrid_property` |
+| Events | `sqlalchemy.event.listens_for` | `rusty_alchemy.event.listens_for` | `event.listens_for` |

@@ -36,3 +36,41 @@ Hydrated collections stay attached as plain Python lists/objects after `db.close
 
 - Accessing `author.articles` while the `Database` is still open automatically loads and caches the related rows.
 - Accessing an unloaded relationship after `db.close()` raises an explicit `OperationalError` reminding you to add `.include(...)`, rather than silently returning stale empty data.
+
+## Many-to-Many (`secondary=`)
+
+Define association tables using `Table` (or a `Model` / table name) and wire `relationship(..., secondary=...)`:
+
+```python
+from rusty_alchemy import Column, ForeignKey, Integer, Mapped, Table, mapped_column, relationship
+
+user_roles = Table(
+    "user_roles",
+    Base.metadata,
+    Column("user_id", Integer, ForeignKey("users.id"), primary_key=True),
+    Column("role_id", Integer, ForeignKey("roles.id"), primary_key=True),
+)
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    roles: Mapped[list["Role"]] = relationship(secondary=user_roles, back_populates="users")
+```
+
+Saving `user` syncs association table rows cleanly (adding new links and removing unlinked rows), and `.include(User.roles)` / `selectinload(User.roles)` loads many-to-many collections in batched queries.
+
+## Cascade & Delete-Orphan (`cascade=`)
+
+Pass `cascade="all, delete-orphan"` to delete child rows when they are removed from a parent's collection or when the parent itself is deleted:
+
+```python
+children: Mapped[list["Child"]] = relationship(
+    back_populates="parent",
+    cascade="all, delete-orphan",
+)
+```
+
+## Hybrid Properties & Lifecycle Events
+
+Use `rusty_alchemy.ext.hybrid` (`hybrid_property`, `hybrid_method`) for computed properties that evaluate both in Python and inside SQL `select(...).where(...)`, and `rusty_alchemy.event.listens_for(...)` to hook into `before_insert`, `after_insert`, `before_update`, `after_update`, `before_delete`, `after_delete`, `after_commit`, and `after_rollback`.
+

@@ -1,32 +1,98 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::error::RustyAlchemyError;
-use crate::schema::Table;
+use crate::schema::{
+    AliasedTable, Column, ColumnCollection, ColumnDef, CteMeta, DataType, Table, TableRef,
+};
 use crate::sql::compiler::{
     compile_delete_cached, compile_insert_cached, compile_select_cached, compile_update_cached,
 };
-use crate::sql::{
-    extract_expr_node, extract_expr_with_tables, BinaryOp, ColumnRef, Expr, ExprNode,
-};
+use crate::sql::{extract_expr_node, extract_expr_with_refs, BinaryOp, ColumnRef, Expr, ExprNode};
 use crate::value::SqlValue;
 
 #[derive(Clone, Debug)]
+pub enum JoinTarget {
+    Table(TableRef),
+    Cte(Arc<CteMeta>),
+}
+
+impl JoinTarget {
+    pub fn effective_name(&self) -> &str {
+        match self {
+            JoinTarget::Table(tr) => tr.effective_name(),
+            JoinTarget::Cte(c) => &c.name,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct JoinSpec {
-    pub table: Table,
+    pub target: JoinTarget,
     pub on_clause: ExprNode,
     pub is_outer: bool,
+}
+
+#[pyclass(name = "CTE", module = "rusty_alchemy._core")]
+#[derive(Clone, Debug)]
+pub struct CTE {
+    pub meta: Arc<CteMeta>,
+    pub cols: Vec<Column>,
+}
+
+#[pymethods]
+impl CTE {
+    #[getter]
+    pub fn name(&self) -> &str {
+        &self.meta.name
+    }
+
+    #[getter]
+    pub fn c(&self) -> ColumnCollection {
+        ColumnCollection::new(self.cols.clone())
+    }
+
+    #[getter]
+    pub fn columns(&self) -> ColumnCollection {
+        self.c()
+    }
+
+    pub fn __getattr__(&self, name: &str) -> PyResult<Column> {
+        self.c().__getattr__(name)
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!("CTE('{}')", self.meta.name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum OnConflictAction {
+    DoNothing,
+    DoUpdate {
+        set_clauses: Vec<(String, ExprNode)>,
+        where_clauses: Vec<ExprNode>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct OnConflictSpec {
+    pub index_elements: Vec<String>,
+    pub action: OnConflictAction,
 }
 
 #[pyclass(name = "Select", module = "rusty_alchemy._core")]
 #[derive(Clone)]
 pub struct Select {
     pub columns: Vec<ExprNode>,
-    pub from_tables: Vec<Table>,
-    pub referenced_tables: Vec<Table>,
+    pub from_tables: Vec<TableRef>,
+    pub referenced_tables: Vec<TableRef>,
+    pub from_ctes: Vec<String>,
+    pub ctes: Vec<Arc<CteMeta>>,
     pub joins: Vec<JoinSpec>,
     pub where_clauses: Vec<ExprNode>,
     pub group_by: Vec<ExprNode>,
@@ -41,57 +107,81 @@ pub struct Select {
 }
 
 impl Select {
-    fn known_tables(&self) -> Vec<&Table> {
-        let mut out: Vec<&Table> = if !self.from_tables.is_empty() {
-            self.from_tables.iter().collect()
+    pub fn push_cte_unique(&mut self, meta: Arc<CteMeta>) {
+        if !self.ctes.iter().any(|c| c.name == meta.name) {
+            self.ctes.push(meta);
+        }
+    }
+
+    fn push_refs(&mut self, tables: Vec<TableRef>, ctes: Vec<Arc<CteMeta>>) {
+        for tr in tables {
+            if !self
+                .referenced_tables
+                .iter()
+                .any(|x| x.effective_name() == tr.effective_name())
+            {
+                self.referenced_tables.push(tr);
+            }
+        }
+        for c in ctes {
+            self.push_cte_unique(c);
+        }
+    }
+
+    fn known_table_refs(&self) -> Vec<TableRef> {
+        let mut out: Vec<TableRef> = if !self.from_tables.is_empty() {
+            self.from_tables.clone()
         } else {
-            self.referenced_tables.iter().collect()
+            self.referenced_tables.clone()
         };
         for j in &self.joins {
-            out.push(&j.table);
+            if let JoinTarget::Table(tr) = &j.target {
+                out.push(tr.clone());
+            }
         }
         out
     }
 
-    fn infer_join_condition(&self, target: &Table) -> PyResult<ExprNode> {
-        let existing = self.known_tables();
+    fn infer_join_condition(&self, target: &TableRef) -> PyResult<ExprNode> {
+        let existing = self.known_table_refs();
         let mut matches = Vec::new();
+        let target_alias = target.effective_name();
 
-        // Check foreign keys on target pointing to existing tables
-        for col in &target.inner.columns {
+        for col in &target.table.inner.columns {
             if let Some(fk) = col.foreign_key() {
                 if let Some((ref_table, ref_col)) = fk.target_parts() {
-                    if existing.iter().any(|t| t.name() == ref_table) {
-                        matches.push(ExprNode::Binary {
-                            left: Box::new(ExprNode::Column(ColumnRef {
-                                table: Some(target.name().to_string()),
-                                column: col.name(),
-                            })),
-                            op: BinaryOp::Eq,
-                            right: Box::new(ExprNode::Column(ColumnRef {
-                                table: Some(ref_table.to_string()),
-                                column: ref_col.to_string(),
-                            })),
-                        });
+                    for ext in &existing {
+                        if ext.table.name() == ref_table {
+                            matches.push(ExprNode::Binary {
+                                left: Box::new(ExprNode::Column(ColumnRef {
+                                    table: Some(target_alias.to_string()),
+                                    column: col.name(),
+                                })),
+                                op: BinaryOp::Eq,
+                                right: Box::new(ExprNode::Column(ColumnRef {
+                                    table: Some(ext.effective_name().to_string()),
+                                    column: ref_col.to_string(),
+                                })),
+                            });
+                        }
                     }
                 }
             }
         }
 
-        // Check foreign keys on existing tables pointing to target
         for ext in &existing {
-            for col in &ext.inner.columns {
+            for col in &ext.table.inner.columns {
                 if let Some(fk) = col.foreign_key() {
                     if let Some((ref_table, ref_col)) = fk.target_parts() {
-                        if ref_table == target.name() {
+                        if ref_table == target.table.name() {
                             matches.push(ExprNode::Binary {
                                 left: Box::new(ExprNode::Column(ColumnRef {
-                                    table: Some(ext.name().to_string()),
+                                    table: Some(ext.effective_name().to_string()),
                                     column: col.name(),
                                 })),
                                 op: BinaryOp::Eq,
                                 right: Box::new(ExprNode::Column(ColumnRef {
-                                    table: Some(target.name().to_string()),
+                                    table: Some(target_alias.to_string()),
                                     column: ref_col.to_string(),
                                 })),
                             });
@@ -105,12 +195,12 @@ impl Select {
             1 => Ok(matches.into_iter().next().expect("1 match")),
             0 => Err(RustyAlchemyError::Argument(format!(
                 "Could not infer JOIN ON condition for table '{}'; pass an explicit onclause",
-                target.name()
+                target.effective_name()
             ))
             .into()),
             _ => Err(RustyAlchemyError::Argument(format!(
                 "Ambiguous foreign keys joining table '{}'; pass an explicit onclause",
-                target.name()
+                target.effective_name()
             ))
             .into()),
         }
@@ -123,7 +213,9 @@ impl Select {
     pub fn where_(&self, clauses: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let mut next = self.clone();
         for item in clauses.iter() {
-            next.where_clauses.push(extract_expr_node(&item)?);
+            let (node, tables, ctes) = extract_expr_with_refs(&item)?;
+            next.push_refs(tables, ctes);
+            next.where_clauses.push(node);
         }
         Ok(next)
     }
@@ -145,21 +237,49 @@ impl Select {
         onclause: Option<&Bound<'_, PyAny>>,
         isouter: bool,
     ) -> PyResult<Self> {
-        let table = extract_table(target)?;
         let mut next = self.clone();
+        if let Ok(cte_ref) = target.extract::<PyRef<'_, CTE>>() {
+            let on_node = match onclause {
+                Some(oc) if !oc.is_none() => {
+                    let (n, t, c) = extract_expr_with_refs(oc)?;
+                    next.push_refs(t, c);
+                    n
+                }
+                _ => {
+                    return Err(RustyAlchemyError::Argument(
+                        "Joining a CTE requires an explicit onclause".to_string(),
+                    )
+                    .into());
+                }
+            };
+            next.push_cte_unique(cte_ref.meta.clone());
+            next.joins.push(JoinSpec {
+                target: JoinTarget::Cte(cte_ref.meta.clone()),
+                on_clause: on_node,
+                is_outer: isouter,
+            });
+            return Ok(next);
+        }
+
+        let target_ref = extract_table_ref(target)?;
         if next.from_tables.is_empty() {
-            for ref_t in &next.referenced_tables {
-                if ref_t.name() != table.name() {
-                    next.from_tables.push(ref_t.clone());
+            let ref_tables = next.referenced_tables.clone();
+            for ref_t in ref_tables {
+                if ref_t.effective_name() != target_ref.effective_name() {
+                    next.from_tables.push(ref_t);
                 }
             }
         }
         let on_node = match onclause {
-            Some(oc) if !oc.is_none() => extract_expr_node(oc)?,
-            _ => next.infer_join_condition(&table)?,
+            Some(oc) if !oc.is_none() => {
+                let (n, t, c) = extract_expr_with_refs(oc)?;
+                next.push_refs(t, c);
+                n
+            }
+            _ => next.infer_join_condition(&target_ref)?,
         };
         next.joins.push(JoinSpec {
-            table,
+            target: JoinTarget::Table(target_ref),
             on_clause: on_node,
             is_outer: isouter,
         });
@@ -167,10 +287,21 @@ impl Select {
     }
 
     pub fn select_from(&self, target: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let table = extract_table(target)?;
         let mut next = self.clone();
-        if !next.from_tables.iter().any(|t| t.name() == table.name()) {
-            next.from_tables.push(table);
+        if let Ok(cte_ref) = target.extract::<PyRef<'_, CTE>>() {
+            next.push_cte_unique(cte_ref.meta.clone());
+            if !next.from_ctes.iter().any(|n| n == &cte_ref.meta.name) {
+                next.from_ctes.push(cte_ref.meta.name.clone());
+            }
+            return Ok(next);
+        }
+        let tr = extract_table_ref(target)?;
+        if !next
+            .from_tables
+            .iter()
+            .any(|t| t.effective_name() == tr.effective_name())
+        {
+            next.from_tables.push(tr);
         }
         Ok(next)
     }
@@ -188,7 +319,9 @@ impl Select {
     pub fn order_by(&self, clauses: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let mut next = self.clone();
         for item in clauses.iter() {
-            next.order_by.push(extract_expr_node(&item)?);
+            let (node, tables, ctes) = extract_expr_with_refs(&item)?;
+            next.push_refs(tables, ctes);
+            next.order_by.push(node);
         }
         Ok(next)
     }
@@ -197,7 +330,9 @@ impl Select {
     pub fn group_by(&self, clauses: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let mut next = self.clone();
         for item in clauses.iter() {
-            next.group_by.push(extract_expr_node(&item)?);
+            let (node, tables, ctes) = extract_expr_with_refs(&item)?;
+            next.push_refs(tables, ctes);
+            next.group_by.push(node);
         }
         Ok(next)
     }
@@ -206,7 +341,9 @@ impl Select {
     pub fn having(&self, clauses: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let mut next = self.clone();
         for item in clauses.iter() {
-            next.having.push(extract_expr_node(&item)?);
+            let (node, tables, ctes) = extract_expr_with_refs(&item)?;
+            next.push_refs(tables, ctes);
+            next.having.push(node);
         }
         Ok(next)
     }
@@ -311,6 +448,52 @@ impl Select {
         }))
     }
 
+    pub fn cte(&self, name: &str) -> PyResult<CTE> {
+        let compiled = compile_select_cached(self, None)?;
+        let meta = Arc::new(CteMeta {
+            name: name.to_string(),
+            sql: compiled.sql,
+            params: compiled.params,
+        });
+        let mut cols = Vec::with_capacity(self.columns.len());
+        for (idx, expr) in self.columns.iter().enumerate() {
+            let col_name = match expr {
+                ExprNode::Column(c) => c.column.clone(),
+                ExprNode::Alias { alias, .. } => alias.clone(),
+                _ => format!("col_{idx}"),
+            };
+            cols.push(Column {
+                def: Arc::new(RwLock::new(ColumnDef {
+                    name: col_name,
+                    data_type: DataType::Text,
+                    primary_key: false,
+                    autoincrement: false,
+                    nullable: true,
+                    unique: false,
+                    index: false,
+                    default: None,
+                    server_default: None,
+                    foreign_key: None,
+                    table_name: Some(name.to_string()),
+                    table_def: None,
+                    alias_of: None,
+                    cte_meta: Some(meta.clone()),
+                })),
+            });
+        }
+        Ok(CTE { meta, cols })
+    }
+
+    #[pyo3(signature = (*ctes))]
+    pub fn with_cte(&self, ctes: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let mut next = self.clone();
+        for item in ctes.iter() {
+            let cte_ref = item.extract::<PyRef<'_, CTE>>()?;
+            next.push_cte_unique(cte_ref.meta.clone());
+        }
+        Ok(next)
+    }
+
     #[getter]
     pub fn _orm_model(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.orm_model.as_ref().map(|m| m.clone_ref(py))
@@ -344,10 +527,23 @@ pub struct Insert {
     pub table: Table,
     pub values: Option<Vec<(String, ExprNode)>>,
     pub returning: Vec<ExprNode>,
+    pub on_conflict: Option<OnConflictSpec>,
 }
 
 #[pymethods]
 impl Insert {
+    #[getter]
+    pub fn excluded(&self) -> ColumnCollection {
+        let cols = self
+            .table
+            .inner
+            .columns
+            .iter()
+            .map(|c| Column::new_detached(c.name(), Some("excluded".to_string())))
+            .collect();
+        ColumnCollection::new(cols)
+    }
+
     #[pyo3(signature = (mapping=None, **kwargs))]
     pub fn values(
         &self,
@@ -357,6 +553,59 @@ impl Insert {
         let pairs = extract_value_pairs(mapping, kwargs)?;
         let mut next = self.clone();
         next.values = Some(pairs);
+        Ok(next)
+    }
+
+    #[pyo3(signature = (*, index_elements=None))]
+    pub fn on_conflict_do_nothing(
+        &self,
+        index_elements: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let elems = extract_index_elements(index_elements)?;
+        let mut next = self.clone();
+        next.on_conflict = Some(OnConflictSpec {
+            index_elements: elems,
+            action: OnConflictAction::DoNothing,
+        });
+        Ok(next)
+    }
+
+    #[pyo3(signature = (*, index_elements=None, set_=None, where_=None, **kwargs))]
+    pub fn on_conflict_do_update(
+        &self,
+        index_elements: Option<&Bound<'_, PyAny>>,
+        set_: Option<&Bound<'_, PyDict>>,
+        where_: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let elems = extract_index_elements(index_elements)?;
+        if elems.is_empty() {
+            return Err(RustyAlchemyError::Argument(
+                "on_conflict_do_update requires non-empty index_elements".to_string(),
+            )
+            .into());
+        }
+        let set_clauses = extract_value_pairs(set_, kwargs)?;
+        if set_clauses.is_empty() {
+            return Err(RustyAlchemyError::Argument(
+                "on_conflict_do_update requires set_ mapping or keyword arguments".to_string(),
+            )
+            .into());
+        }
+        let mut where_clauses = Vec::new();
+        if let Some(w) = where_ {
+            if !w.is_none() {
+                where_clauses.push(extract_expr_node(w)?);
+            }
+        }
+        let mut next = self.clone();
+        next.on_conflict = Some(OnConflictSpec {
+            index_elements: elems,
+            action: OnConflictAction::DoUpdate {
+                set_clauses,
+                where_clauses,
+            },
+        });
         Ok(next)
     }
 
@@ -482,6 +731,9 @@ pub fn extract_table(obj: &Bound<'_, PyAny>) -> PyResult<Table> {
     if let Ok(table) = obj.extract::<PyRef<'_, Table>>() {
         return Ok(table.clone());
     }
+    if let Ok(aliased) = obj.extract::<PyRef<'_, AliasedTable>>() {
+        return Ok(aliased.table.clone());
+    }
     if let Ok(inner) = obj.getattr("__table__") {
         if let Ok(table) = inner.extract::<PyRef<'_, Table>>() {
             return Ok(table.clone());
@@ -492,6 +744,54 @@ pub fn extract_table(obj: &Bound<'_, PyAny>) -> PyResult<Table> {
         obj.repr()?
     ))
     .into())
+}
+
+pub fn extract_table_ref(obj: &Bound<'_, PyAny>) -> PyResult<TableRef> {
+    if let Ok(aliased) = obj.extract::<PyRef<'_, AliasedTable>>() {
+        return Ok(TableRef {
+            table: aliased.table.clone(),
+            alias: Some(aliased.alias.clone()),
+        });
+    }
+    if let Ok(aliased_attr) = obj.getattr("_aliased_table") {
+        if let Ok(aliased) = aliased_attr.extract::<PyRef<'_, AliasedTable>>() {
+            return Ok(TableRef {
+                table: aliased.table.clone(),
+                alias: Some(aliased.alias.clone()),
+            });
+        }
+    }
+    let table = extract_table(obj)?;
+    Ok(TableRef { table, alias: None })
+}
+
+fn extract_index_elements(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(val) = obj else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in val.try_iter()? {
+        let item = item?;
+        if let Ok(s) = item.extract::<String>() {
+            out.push(s);
+        } else if let Ok(col) = item.extract::<PyRef<'_, Column>>() {
+            out.push(col.name());
+        } else if let Ok(inner) = item.getattr("_column") {
+            if let Ok(col) = inner.extract::<PyRef<'_, Column>>() {
+                out.push(col.name());
+            }
+        } else {
+            return Err(RustyAlchemyError::Argument(format!(
+                "Invalid index_elements entry: {}",
+                item.repr()?
+            ))
+            .into());
+        }
+    }
+    Ok(out)
 }
 
 fn extract_value_pairs(
@@ -527,16 +827,77 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
     let mut columns = Vec::new();
     let mut from_tables = Vec::new();
     let mut referenced_tables = Vec::new();
+    let mut from_ctes = Vec::new();
+    let mut ctes: Vec<Arc<CteMeta>> = Vec::new();
     let mut seen_tables = HashSet::new();
     let mut seen_refs = HashSet::new();
+    let mut seen_ctes = HashSet::new();
     let mut orm_model: Option<Arc<Py<PyAny>>> = None;
     let mut single_model_candidate = entities.len() == 1;
 
     for item in entities.iter() {
+        if let Ok(cte_ref) = item.extract::<PyRef<'_, CTE>>() {
+            single_model_candidate = false;
+            if seen_ctes.insert(cte_ref.meta.name.clone()) {
+                ctes.push(cte_ref.meta.clone());
+            }
+            if !from_ctes.iter().any(|n| n == &cte_ref.meta.name) {
+                from_ctes.push(cte_ref.meta.name.clone());
+            }
+            for col in &cte_ref.cols {
+                columns.push(col.to_expr().node);
+            }
+            continue;
+        }
+        if let Ok(aliased) = item.extract::<PyRef<'_, AliasedTable>>() {
+            single_model_candidate = false;
+            if seen_tables.insert(aliased.alias.clone()) {
+                from_tables.push(TableRef {
+                    table: aliased.table.clone(),
+                    alias: Some(aliased.alias.clone()),
+                });
+            }
+            for col in &aliased.c().keys() {
+                columns.push(ExprNode::Column(ColumnRef {
+                    table: Some(aliased.alias.clone()),
+                    column: col.clone(),
+                }));
+            }
+            continue;
+        }
+        if let Ok(aliased_attr) = item.getattr("_aliased_table") {
+            if let Ok(aliased) = aliased_attr.extract::<PyRef<'_, AliasedTable>>() {
+                if single_model_candidate && orm_model.is_none() {
+                    if let Ok(model_cls) = item.getattr("_model_cls") {
+                        orm_model = Some(Arc::new(model_cls.unbind()));
+                    } else {
+                        single_model_candidate = false;
+                    }
+                } else {
+                    single_model_candidate = false;
+                }
+                if seen_tables.insert(aliased.alias.clone()) {
+                    from_tables.push(TableRef {
+                        table: aliased.table.clone(),
+                        alias: Some(aliased.alias.clone()),
+                    });
+                }
+                for col in &aliased.c().keys() {
+                    columns.push(ExprNode::Column(ColumnRef {
+                        table: Some(aliased.alias.clone()),
+                        column: col.clone(),
+                    }));
+                }
+                continue;
+            }
+        }
         if let Ok(table) = item.extract::<PyRef<'_, Table>>() {
             single_model_candidate = false;
             if seen_tables.insert(table.name().to_string()) {
-                from_tables.push(table.clone());
+                from_tables.push(TableRef {
+                    table: table.clone(),
+                    alias: None,
+                });
             }
             for col in &table.inner.columns {
                 columns.push(col.to_expr().node);
@@ -549,7 +910,10 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
                     orm_model = Some(Arc::new(item.clone().unbind()));
                 }
                 if seen_tables.insert(table.name().to_string()) {
-                    from_tables.push(table.clone());
+                    from_tables.push(TableRef {
+                        table: table.clone(),
+                        alias: None,
+                    });
                 }
                 for col in &table.inner.columns {
                     columns.push(col.to_expr().node);
@@ -558,10 +922,15 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
             }
         }
         single_model_candidate = false;
-        let (expr_node, expr_tables) = extract_expr_with_tables(&item)?;
-        for t in expr_tables {
-            if seen_refs.insert(t.name().to_string()) {
-                referenced_tables.push(t);
+        let (expr_node, expr_tables, expr_ctes) = extract_expr_with_refs(&item)?;
+        for tr in expr_tables {
+            if seen_refs.insert(tr.effective_name().to_string()) {
+                referenced_tables.push(tr);
+            }
+        }
+        for c in expr_ctes {
+            if seen_ctes.insert(c.name.clone()) {
+                ctes.push(c);
             }
         }
         columns.push(expr_node);
@@ -572,6 +941,8 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
         columns,
         from_tables,
         referenced_tables,
+        from_ctes,
+        ctes,
         joins: Vec::new(),
         where_clauses: Vec::new(),
         group_by: Vec::new(),
@@ -584,6 +955,13 @@ pub fn select(py: Python<'_>, entities: &Bound<'_, PyTuple>) -> PyResult<Select>
         includes: Vec::new(),
         orm_model,
     })
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, name=None))]
+pub fn aliased_table(target: &Bound<'_, PyAny>, name: Option<String>) -> PyResult<AliasedTable> {
+    let table = extract_table(target)?;
+    Ok(AliasedTable::from_table(table, name))
 }
 
 #[pyfunction]
@@ -625,6 +1003,7 @@ pub fn insert(target: &Bound<'_, PyAny>) -> PyResult<Insert> {
         table,
         values: None,
         returning: Vec::new(),
+        on_conflict: None,
     })
 }
 

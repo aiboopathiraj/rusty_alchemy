@@ -1,4 +1,6 @@
 from rusty_alchemy._core import (
+    CTE,
+    AliasedTable,
     Delete,
     Expr,
     Insert,
@@ -27,13 +29,17 @@ from rusty_alchemy._core import (
     union_all,
     update,
 )
+from rusty_alchemy.orm.aliasing import aliased
 
 __all__ = [
+    "AliasedTable",
+    "CTE",
     "Delete",
     "Expr",
     "Insert",
     "Select",
     "Update",
+    "aliased",
     "and_",
     "asc",
     "between",

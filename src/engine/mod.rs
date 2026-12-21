@@ -239,7 +239,17 @@ impl Connection {
             batch_values.push(row);
         }
 
-        let sql = compile_insert_batch_sql(&ins.table, &col_names, &ins.returning);
+        let (sql, tail_params) = compile_insert_batch_sql(
+            &ins.table,
+            &col_names,
+            &ins.returning,
+            ins.on_conflict.as_ref(),
+        );
+        if !tail_params.is_empty() {
+            for row in &mut batch_values {
+                row.extend(tail_params.iter().cloned());
+            }
+        }
         if self.echo {
             eprintln!(
                 "[rusty_alchemy SQL] BATCH ({} rows) | {sql}",

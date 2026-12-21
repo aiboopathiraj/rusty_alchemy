@@ -13,11 +13,20 @@ from rusty_alchemy._core import (
     Result,
     Select,
     create_engine,
-    delete,
     func,
     insert,
     select,
     update,
+)
+from rusty_alchemy._orm_sync import (
+    cascade_delete_instance,
+    eager_load_includes,
+    sync_instance_relationships,
+)
+from rusty_alchemy.event import (
+    dispatch_orm_event,
+    dispatch_session_event,
+    has_orm_listeners,
 )
 from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
 from rusty_alchemy.model import Model, RelationshipAttr
@@ -129,12 +138,20 @@ class Database:
                 existing.release_savepoint(sp)
             return
 
-        with self.engine.begin() as conn:
-            token = self._tx_conn_var.set(conn)
-            try:
-                yield conn
-            finally:
-                self._tx_conn_var.reset(token)
+        committed = False
+        try:
+            with self.engine.begin() as conn:
+                token = self._tx_conn_var.set(conn)
+                try:
+                    yield conn
+                finally:
+                    self._tx_conn_var.reset(token)
+            committed = True
+        except BaseException:
+            dispatch_session_event("after_rollback", self)
+            raise
+        if committed:
+            dispatch_session_event("after_commit", self)
 
     def create_tables(self, *models: type[Model], checkfirst: bool = True) -> None:
         if models:
@@ -188,89 +205,101 @@ class Database:
         instances: list[Any],
         includes: list[str],
     ) -> None:
-        for rel_name in includes:
-            rel_attr = model_cls.__ra_relationships__.get(rel_name)
-            if rel_attr is None:
-                raise ArgumentError(
-                    f"Model '{model_cls.__name__}' has no relationship '{rel_name}'"
-                )
-            target_cls, local_col, remote_col, is_many = rel_attr.resolve_link()
-            key_values = []
-            seen_keys = set()
-            for inst in instances:
-                val = inst.__dict__.get(local_col)
-                if val is not None and val not in seen_keys:
-                    seen_keys.add(val)
-                    key_values.append(val)
-
-            if not key_values:
-                for inst in instances:
-                    inst.__dict__[rel_name] = [] if is_many else None
-                continue
-
-            remote_column = target_cls.__ra_columns__[remote_col]
-            loaded = self.scalars(select(target_cls).where(remote_column.in_(key_values))).all()
-
-            if is_many:
-                grouped: dict[Any, list[Any]] = {}
-                for child in loaded:
-                    fk_val = child.__dict__.get(remote_col)
-                    grouped.setdefault(fk_val, []).append(child)
-                for inst in instances:
-                    children = grouped.get(inst.__dict__.get(local_col), [])
-                    inst.__dict__[rel_name] = children
-                    if rel_attr.info.back_populates:
-                        bp = rel_attr.info.back_populates
-                        for ch in children:
-                            ch.__dict__[bp] = inst
-            else:
-                by_key: dict[Any, Any] = {
-                    parent.__dict__.get(remote_col): parent for parent in loaded
-                }
-                for inst in instances:
-                    inst.__dict__[rel_name] = by_key.get(inst.__dict__.get(local_col))
+        eager_load_includes(
+            self,
+            model_cls,
+            instances,
+            includes,
+            db_ref=weakref.ref(self),
+        )
 
     def save(self, instance: M) -> M:
+        visited: set[int] = set()
+        with self.transaction() as conn:
+            self._save_in_tx(conn, instance, visited)
+        return instance
+
+    def _save_in_tx(self, conn: Connection, instance: Model, visited: set[int]) -> None:
+        obj_id = id(instance)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+
         cls = instance.__class__
         pk_col = cls.__ra_pk_col__
         table = cls.__table__
         pk_val = instance.__dict__.get(pk_col) if pk_col else None
         db_weak = weakref.ref(self)
 
-        with self.transaction():
-            if pk_col is not None and pk_val is not None:
+        if pk_col is not None and pk_val is not None:
+            check_update_events = has_orm_listeners(cls, "before_update", "after_update")
+            row_exists = True
+            if check_update_events:
+                row_exists = (
+                    conn.execute(
+                        select(cls.__ra_columns__[pk_col]).where(
+                            cls.__ra_columns__[pk_col] == pk_val
+                        )
+                    ).first()
+                    is not None
+                )
+            if not row_exists:
+                self._insert_single_instance(conn, instance, db_weak)
+            else:
+                if check_update_events:
+                    dispatch_orm_event("before_update", conn, instance)
                 update_data = {
                     k: instance.__dict__.get(k)
                     for k in cls.__ra_columns__
                     if k != pk_col
                 }
                 if update_data:
-                    upd_res = self.execute(
+                    upd_res = conn.execute(
                         update(table)
                         .where(cls.__ra_columns__[pk_col] == pk_val)
                         .values(update_data)
                     )
-                    if upd_res.rowcount == 0:
-                        self._insert_single_instance(instance)
+                    if upd_res.rowcount == 0 and not check_update_events:
+                        self._insert_single_instance(conn, instance, db_weak)
+                    elif upd_res.rowcount > 0 and check_update_events:
+                        dispatch_orm_event("after_update", conn, instance)
                 else:
-                    exists = self.execute(
-                        select(cls.__ra_columns__[pk_col]).where(
-                            cls.__ra_columns__[pk_col] == pk_val
-                        )
-                    ).first()
-                    if exists is None:
-                        self._insert_single_instance(instance)
-            else:
-                self._insert_single_instance(instance)
+                    exists = (
+                        row_exists
+                        if check_update_events
+                        else conn.execute(
+                            select(cls.__ra_columns__[pk_col]).where(
+                                cls.__ra_columns__[pk_col] == pk_val
+                            )
+                        ).first()
+                        is not None
+                    )
+                    if not exists:
+                        self._insert_single_instance(conn, instance, db_weak)
+                    elif check_update_events:
+                        dispatch_orm_event("after_update", conn, instance)
+        else:
+            self._insert_single_instance(conn, instance, db_weak)
 
-            instance.__dict__["_ra_db"] = db_weak
-            self._cascade_pending_children(instance)
-        return instance
+        instance.__dict__["_ra_db"] = db_weak
+        sync_instance_relationships(
+            conn,
+            instance,
+            db_ref=db_weak,
+            save_fn=lambda child: self._save_in_tx(conn, child, visited),
+            delete_fn=lambda child: cascade_delete_instance(conn, child, db_ref=db_weak),
+        )
 
-    def _insert_single_instance(self, instance: Model) -> None:
+    def _insert_single_instance(
+        self,
+        conn: Connection,
+        instance: Model,
+        db_weak: weakref.ref[Database],
+    ) -> None:
         cls = instance.__class__
         pk_col = cls.__ra_pk_col__
         table = cls.__table__
+        dispatch_orm_event("before_insert", conn, instance)
         payload: dict[str, Any] = {}
         for col_name in cls.__ra_columns__:
             val = instance.__dict__.get(col_name)
@@ -279,33 +308,13 @@ class Database:
             payload[col_name] = val
 
         if pk_col is not None:
-            res = self.execute(insert(table).values(payload).returning(cls.__ra_columns__[pk_col]))
+            res = conn.execute(insert(table).values(payload).returning(cls.__ra_columns__[pk_col]))
             new_pk = res.scalar_one()
             instance.__dict__[pk_col] = new_pk
         else:
-            self.execute(insert(table).values(payload))
-
-    def _cascade_pending_children(self, instance: Model) -> None:
-        cls = instance.__class__
-        for rel_name, rel_attr in cls.__ra_relationships__.items():
-            if not rel_attr.is_many:
-                continue
-            children = instance.__dict__.get(rel_name)
-            if not children:
-                continue
-            target_cls, local_col, remote_col, _ = rel_attr.resolve_link()
-            parent_key = instance.__dict__.get(local_col)
-            pending_insert: list[Model] = []
-            target_pk = target_cls.__ra_pk_col__
-            for child in children:
-                if parent_key is not None:
-                    child.__dict__[remote_col] = parent_key
-                if target_pk and child.__dict__.get(target_pk) is None:
-                    pending_insert.append(child)
-                else:
-                    self.save(child)
-            if pending_insert:
-                self.save_all(pending_insert)
+            conn.execute(insert(table).values(payload))
+        instance.__dict__["_ra_db"] = db_weak
+        dispatch_orm_event("after_insert", conn, instance)
 
     def save_all(self, instances: Sequence[M]) -> list[M]:
         items = list(instances)
@@ -313,7 +322,8 @@ class Database:
             return items
 
         db_weak = weakref.ref(self)
-        with self.transaction():
+        visited: set[int] = set()
+        with self.transaction() as conn:
             # Group inserts by model class for single-pass Rust batch insert
             by_cls_insert: dict[type[Model], list[Model]] = {}
             updates: list[Model] = []
@@ -327,28 +337,45 @@ class Database:
                     updates.append(inst)
 
             for cls, group in by_cls_insert.items():
+                for inst in group:
+                    dispatch_orm_event("before_insert", conn, inst)
                 pk_col = cls.__ra_pk_col__
                 if pk_col is None:
                     insert_cols = list(cls.__ra_columns__.keys())
                     rows = [{c: inst.__dict__.get(c) for c in insert_cols} for inst in group]
-                    self.execute(insert(cls.__table__), rows)
-                    for inst in group:
-                        inst.__dict__["_ra_db"] = db_weak
-                        self._cascade_pending_children(inst)
+                    conn.execute(insert(cls.__table__), rows)
                 else:
                     insert_cols = [c for c in cls.__ra_columns__ if c != pk_col]
                     rows = [{c: inst.__dict__.get(c) for c in insert_cols} for inst in group]
-                    pk_values = self.execute(
-                        insert(cls.__table__).returning(cls.__ra_columns__[pk_col]),
-                        rows,
-                    ).scalars().all()
+                    pk_values = (
+                        conn.execute(
+                            insert(cls.__table__).returning(cls.__ra_columns__[pk_col]),
+                            rows,
+                        )
+                        .scalars()
+                        .all()
+                    )
                     for inst, pk_val in zip(group, pk_values, strict=True):
                         inst.__dict__[pk_col] = pk_val
-                        inst.__dict__["_ra_db"] = db_weak
-                        self._cascade_pending_children(inst)
+
+                for inst in group:
+                    visited.add(id(inst))
+                    inst.__dict__["_ra_db"] = db_weak
+                    dispatch_orm_event("after_insert", conn, inst)
+
+                for inst in group:
+                    sync_instance_relationships(
+                        conn,
+                        inst,
+                        db_ref=db_weak,
+                        save_fn=lambda child: self._save_in_tx(conn, child, visited),
+                        delete_fn=lambda child: cascade_delete_instance(
+                            conn, child, db_ref=db_weak
+                        ),
+                    )
 
             for inst in updates:
-                self.save(inst)
+                self._save_in_tx(conn, inst, visited)
 
         return items
 
@@ -482,17 +509,10 @@ class Database:
         if isinstance(target, Delete):
             return int(self.execute(target).rowcount)
         if isinstance(target, Model):
-            cls = target.__class__
-            pk_col = cls.__ra_pk_col__
-            if pk_col is None:
-                raise ArgumentError(f"Model '{cls.__name__}' does not define a primary_key")
-            pk_val = target.__dict__.get(pk_col)
-            if pk_val is None:
-                return 0
-            res = self.execute(
-                delete(cls.__table__).where(cls.__ra_columns__[pk_col] == pk_val)
-            )
-            return int(res.rowcount)
+            with self.transaction() as conn:
+                return cascade_delete_instance(
+                    conn, target, db_ref=weakref.ref(self)
+                )
         raise ArgumentError(f"delete() expected a Model instance or Delete statement, got {target!r}")
 
     def close(self) -> None:

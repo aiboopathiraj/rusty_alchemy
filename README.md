@@ -147,6 +147,7 @@ Full guides live in [`docs/`](docs/index.md):
 - [Async Support](docs/async.md)
 - [Migration from SQLAlchemy](docs/migration-from-sqlalchemy.md)
 - [Architecture](docs/architecture.md)
+- [Roadmap](docs/roadmap.md)
 
 ---
 

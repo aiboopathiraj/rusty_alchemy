@@ -41,3 +41,58 @@ users = db.scalars(stmt).all()
 - Conditionals, casting, subqueries & unions: `case()`, `cast()`, `distinct()`, `between()`, `exists()`, `null()`, `true()`, `false()`, `.in_(select(...))`, `.scalar_subquery()`, `union()`, `union_all()`
 - Joins: `.join(Post)` (auto-infers `ON` from `ForeignKey`!) or explicit `.join(Post, User.id == Post.user_id)`, `.outerjoin(...)`
 - `RETURNING`: `insert(...).returning(...)`, `update(...).returning(...)`, `delete(...).returning(...)`
+
+## CTEs (`WITH`)
+
+Turn any `Select` into a Common Table Expression with `.cte(name)`:
+
+```python
+from rusty_alchemy import select
+
+eng_cte = select(User.id, User.name).where(User.dept == "eng").cte("eng_users")
+rows = db.execute(select(eng_cte.c.id, eng_cte.c.name).order_by(eng_cte.c.id)).all()
+```
+
+Use `.with_cte(cte1, cte2)` when referencing CTEs inside joins or complex pipelines.
+
+## Window Functions (`.over()`)
+
+```python
+from rusty_alchemy import func, select
+
+stmt = select(
+    Employee.name,
+    func.row_number()
+    .over(partition_by=Employee.dept, order_by=Employee.salary.desc())
+    .label("rank_in_dept"),
+    func.sum(Employee.salary).over(partition_by=Employee.dept).label("dept_total"),
+)
+```
+
+## SQLite Upserts (`ON CONFLICT`)
+
+```python
+from rusty_alchemy.dialects.sqlite import insert
+
+stmt = insert(User).values(email="a@example.com", name="Alice")
+upsert = stmt.on_conflict_do_update(
+    index_elements=[User.email],
+    set_={"name": stmt.excluded.name},
+)
+db.execute(upsert)
+```
+
+Use `.on_conflict_do_nothing(index_elements=[...])` to ignore duplicates, and `where_=...` on `.on_conflict_do_update(...)` for conditional updates.
+
+## Self-Joins & Aliases (`aliased()`)
+
+```python
+from rusty_alchemy import aliased, select
+
+mgr = aliased(Employee, name="mgr")
+rows = db.execute(
+    select(Employee.name, mgr.name.label("manager"))
+    .join(mgr, Employee.manager_id == mgr.id, isouter=True)
+).all()
+```
+

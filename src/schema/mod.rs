@@ -152,6 +152,25 @@ impl ForeignKey {
 }
 
 #[derive(Clone, Debug)]
+pub struct CteMeta {
+    pub name: String,
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TableRef {
+    pub table: Table,
+    pub alias: Option<String>,
+}
+
+impl TableRef {
+    pub fn effective_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or_else(|| self.table.name())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
@@ -165,6 +184,8 @@ pub struct ColumnDef {
     pub foreign_key: Option<ForeignKey>,
     pub table_name: Option<String>,
     pub table_def: Option<Weak<TableDef>>,
+    pub alias_of: Option<Table>,
+    pub cte_meta: Option<Arc<CteMeta>>,
 }
 
 #[pyclass(name = "Column", module = "rusty_alchemy._core")]
@@ -174,6 +195,27 @@ pub struct Column {
 }
 
 impl Column {
+    pub fn new_detached(name: String, table_name: Option<String>) -> Self {
+        Self {
+            def: Arc::new(RwLock::new(ColumnDef {
+                name,
+                data_type: DataType::Text,
+                primary_key: false,
+                autoincrement: false,
+                nullable: true,
+                unique: false,
+                index: false,
+                default: None,
+                server_default: None,
+                foreign_key: None,
+                table_name,
+                table_def: None,
+                alias_of: None,
+                cte_meta: None,
+            })),
+        }
+    }
+
     pub fn def_clone(&self) -> ColumnDef {
         self.def.read().clone()
     }
@@ -185,8 +227,11 @@ impl Column {
     }
 
     pub fn parent_table(&self) -> Option<Table> {
-        self.def
-            .read()
+        let guard = self.def.read();
+        if let Some(tbl) = &guard.alias_of {
+            return Some(tbl.clone());
+        }
+        guard
             .table_def
             .as_ref()
             .and_then(|w| w.upgrade())
@@ -195,18 +240,31 @@ impl Column {
 
     pub fn to_expr(&self) -> Expr {
         let def = self.def.read();
-        let tables = def
-            .table_def
+        let tables = if let Some(tbl) = &def.alias_of {
+            vec![TableRef {
+                table: tbl.clone(),
+                alias: def.table_name.clone(),
+            }]
+        } else if let Some(inner) = def.table_def.as_ref().and_then(|w| w.upgrade()) {
+            vec![TableRef {
+                table: Table { inner },
+                alias: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        let ctes = def
+            .cte_meta
             .as_ref()
-            .and_then(|w| w.upgrade())
-            .map(|inner| vec![Table { inner }])
+            .map(|c| vec![c.clone()])
             .unwrap_or_default();
-        Expr::with_tables(
+        Expr::with_refs(
             ExprNode::Column(ColumnRef {
                 table: def.table_name.clone(),
                 column: def.name.clone(),
             }),
             tables,
+            ctes,
         )
     }
 }
@@ -314,6 +372,8 @@ impl Column {
                 foreign_key: fk_spec,
                 table_name: None,
                 table_def: None,
+                alias_of: None,
+                cte_meta: None,
             })),
         })
     }
@@ -463,6 +523,28 @@ impl Column {
         self.to_expr().label(alias)
     }
 
+    pub fn concat(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
+        self.to_expr().concat(other)
+    }
+
+    pub fn distinct(&self) -> Expr {
+        let e = self.to_expr();
+        Expr::with_refs(
+            crate::sql::ExprNode::Distinct(Box::new(e.node)),
+            e.tables,
+            e.ctes,
+        )
+    }
+
+    #[pyo3(signature = (partition_by=None, order_by=None))]
+    pub fn over(
+        &self,
+        partition_by: Option<&Bound<'_, PyAny>>,
+        order_by: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Expr> {
+        self.to_expr().over(partition_by, order_by)
+    }
+
     pub fn __repr__(&self) -> String {
         let d = self.def.read();
         match &d.table_name {
@@ -476,6 +558,12 @@ impl Column {
 #[derive(Clone)]
 pub struct ColumnCollection {
     cols: Vec<Column>,
+}
+
+impl ColumnCollection {
+    pub fn new(cols: Vec<Column>) -> Self {
+        Self { cols }
+    }
 }
 
 #[pymethods]
@@ -643,6 +731,76 @@ impl Table {
     pub fn __repr__(&self) -> String {
         let names: Vec<String> = self.inner.columns.iter().map(|c| c.name()).collect();
         format!("Table('{}', [{}])", self.inner.name, names.join(", "))
+    }
+}
+
+#[pyclass(name = "AliasedTable", module = "rusty_alchemy._core")]
+#[derive(Clone, Debug)]
+pub struct AliasedTable {
+    pub table: Table,
+    #[pyo3(get)]
+    pub alias: String,
+}
+
+impl AliasedTable {
+    pub fn from_table(table: Table, alias: Option<String>) -> Self {
+        let resolved_alias = alias.unwrap_or_else(|| format!("{}_1", table.name()));
+        Self {
+            table,
+            alias: resolved_alias,
+        }
+    }
+}
+
+#[pymethods]
+impl AliasedTable {
+    #[new]
+    #[pyo3(signature = (table, alias=None))]
+    pub fn new(table: PyRef<'_, Table>, alias: Option<String>) -> Self {
+        Self::from_table((*table).clone(), alias)
+    }
+
+    #[getter]
+    pub fn name(&self) -> &str {
+        &self.alias
+    }
+
+    #[getter]
+    pub fn table_name(&self) -> &str {
+        self.table.name()
+    }
+
+    #[getter]
+    pub fn c(&self) -> ColumnCollection {
+        let aliased_cols = self
+            .table
+            .inner
+            .columns
+            .iter()
+            .map(|c| {
+                let mut def = c.def_clone();
+                def.table_name = Some(self.alias.clone());
+                def.table_def = None;
+                def.alias_of = Some(self.table.clone());
+                Column {
+                    def: Arc::new(RwLock::new(def)),
+                }
+            })
+            .collect();
+        ColumnCollection::new(aliased_cols)
+    }
+
+    #[getter]
+    pub fn columns(&self) -> ColumnCollection {
+        self.c()
+    }
+
+    pub fn __getattr__(&self, name: &str) -> PyResult<Column> {
+        self.c().__getattr__(name)
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!("AliasedTable('{}' AS '{}')", self.table.name(), self.alias)
     }
 }
 

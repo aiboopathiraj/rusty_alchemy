@@ -13,10 +13,12 @@ use crate::engine::{Connection, Engine};
 use crate::error::register_exceptions;
 use crate::result::{MappingResult, QueryResult, Row, RowIter, ScalarResult};
 use crate::schema::{
-    Column, ColumnCollection, ColumnCollectionIter, ForeignKey, Index, MetaData, PySqlType, Table,
+    AliasedTable, Column, ColumnCollection, ColumnCollectionIter, ForeignKey, Index, MetaData,
+    PySqlType, Table,
 };
 use crate::sql::stmt::{
-    delete, insert, select, union, union_all, update, Delete, Insert, Select, Update,
+    aliased_table, delete, insert, select, union, union_all, update, Delete, Insert, Select,
+    Update, CTE,
 };
 use crate::sql::{
     and_, asc, between, case, cast, desc, distinct, exists, literal, not_, null, or_, sql_false,
@@ -53,6 +55,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ColumnCollection>()?;
     m.add_class::<ColumnCollectionIter>()?;
     m.add_class::<Table>()?;
+    m.add_class::<AliasedTable>()?;
+    m.add_class::<CTE>()?;
     m.add_class::<MetaData>()?;
     m.add_class::<Expr>()?;
     m.add_class::<Select>()?;
@@ -63,6 +67,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FuncNamespace>()?;
     m.add("func", FuncNamespace::new())?;
     m.add_function(wrap_pyfunction!(create_engine, m)?)?;
+    m.add_function(wrap_pyfunction!(aliased_table, m)?)?;
     m.add_function(wrap_pyfunction!(select, m)?)?;
     m.add_function(wrap_pyfunction!(insert, m)?)?;
     m.add_function(wrap_pyfunction!(update, m)?)?;

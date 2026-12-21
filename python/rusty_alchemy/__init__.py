@@ -1,5 +1,7 @@
-from rusty_alchemy import engine, exc, ext, orm, schema, sql, types
+from rusty_alchemy import dialects, engine, event, exc, ext, orm, schema, sql, types
 from rusty_alchemy._core import (
+    CTE,
+    AliasedTable,
     Column,
     Connection,
     Delete,
@@ -62,8 +64,10 @@ from rusty_alchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from rusty_alchemy.ext.hybrid import hybrid_method, hybrid_property
 from rusty_alchemy.inspection import inspect
 from rusty_alchemy.model import Field, Model, relationship
+from rusty_alchemy.orm.aliasing import aliased
 from rusty_alchemy.types import (
     JSON,
     UUID,
@@ -83,12 +87,13 @@ from rusty_alchemy.types import (
     Uuid,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "JSON",
     "URL",
     "UUID",
+    "AliasedTable",
     "ArgumentError",
     "AsyncAttrs",
     "AsyncConnection",
@@ -98,6 +103,7 @@ __all__ = [
     "BigInteger",
     "Blob",
     "Boolean",
+    "CTE",
     "Column",
     "Connection",
     "Database",
@@ -140,6 +146,7 @@ __all__ = [
     "Update",
     "Uuid",
     "__version__",
+    "aliased",
     "and_",
     "asc",
     "async_sessionmaker",
@@ -150,13 +157,17 @@ __all__ = [
     "create_engine",
     "delete",
     "desc",
+    "dialects",
     "distinct",
     "engine",
+    "event",
     "exc",
     "exists",
     "ext",
     "false",
     "func",
+    "hybrid_method",
+    "hybrid_property",
     "insert",
     "inspect",
     "joinedload",

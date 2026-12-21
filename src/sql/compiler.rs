@@ -4,7 +4,9 @@ use crate::dialect::sqlite::SqliteDialect;
 use crate::dialect::Dialect;
 use crate::error::{Result, RustyAlchemyError};
 use crate::sql::cache::SqlCompileCache;
-use crate::sql::stmt::{Delete, Insert, Select, Update};
+use crate::sql::stmt::{
+    Delete, Insert, JoinTarget, OnConflictAction, OnConflictSpec, Select, Update,
+};
 use crate::sql::{BinaryOp, ExprNode, OrderDir, UnaryOp};
 use crate::value::SqlValue;
 
@@ -104,36 +106,61 @@ fn compile_select_core(
         write_expr(dialect, col, sql, params);
     }
 
-    let mut from_names: Vec<String> = Vec::new();
+    // Build FROM items from explicit from_tables/from_ctes, or infer from columns/where
+    let mut from_items: Vec<(String, Option<String>)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for t in &stmt.from_tables {
-        if seen.insert(t.name().to_string()) {
-            from_names.push(t.name().to_string());
+
+    for tr in &stmt.from_tables {
+        let eff = tr.effective_name().to_string();
+        if seen.insert(eff) {
+            from_items.push((tr.table.name().to_string(), tr.alias.clone()));
         }
     }
-    if from_names.is_empty() {
-        let mut inferred = Vec::new();
-        for c in &stmt.columns {
-            collect_expr_tables(c, &mut inferred);
+    for cte_name in &stmt.from_ctes {
+        if seen.insert(cte_name.clone()) {
+            from_items.push((cte_name.clone(), None));
         }
-        for w in &stmt.where_clauses {
-            collect_expr_tables(w, &mut inferred);
+    }
+
+    if from_items.is_empty() {
+        let joined_names: HashSet<&str> = stmt
+            .joins
+            .iter()
+            .map(|j| j.target.effective_name())
+            .collect();
+        for tr in &stmt.referenced_tables {
+            let eff = tr.effective_name().to_string();
+            if !joined_names.contains(eff.as_str()) && seen.insert(eff) {
+                from_items.push((tr.table.name().to_string(), tr.alias.clone()));
+            }
         }
-        let joined_names: HashSet<&str> = stmt.joins.iter().map(|j| j.table.name()).collect();
-        for name in inferred {
-            if !joined_names.contains(name.as_str()) && seen.insert(name.clone()) {
-                from_names.push(name);
+        if from_items.is_empty() {
+            let mut inferred = Vec::new();
+            for c in &stmt.columns {
+                collect_expr_tables(c, &mut inferred);
+            }
+            for w in &stmt.where_clauses {
+                collect_expr_tables(w, &mut inferred);
+            }
+            for name in inferred {
+                if !joined_names.contains(name.as_str()) && seen.insert(name.clone()) {
+                    from_items.push((name, None));
+                }
             }
         }
     }
 
-    if !from_names.is_empty() {
+    if !from_items.is_empty() {
         sql.push_str(" FROM ");
-        for (idx, name) in from_names.iter().enumerate() {
+        for (idx, (name, alias)) in from_items.iter().enumerate() {
             if idx > 0 {
                 sql.push_str(", ");
             }
             sql.push_str(&dialect.quote_ident(name));
+            if let Some(a) = alias {
+                sql.push_str(" AS ");
+                sql.push_str(&dialect.quote_ident(a));
+            }
         }
     }
 
@@ -143,7 +170,18 @@ fn compile_select_core(
         } else {
             sql.push_str(" INNER JOIN ");
         }
-        sql.push_str(&dialect.quote_ident(join.table.name()));
+        match &join.target {
+            JoinTarget::Table(tr) => {
+                sql.push_str(&dialect.quote_ident(tr.table.name()));
+                if let Some(a) = &tr.alias {
+                    sql.push_str(" AS ");
+                    sql.push_str(&dialect.quote_ident(a));
+                }
+            }
+            JoinTarget::Cte(c) => {
+                sql.push_str(&dialect.quote_ident(&c.name));
+            }
+        }
         sql.push_str(" ON ");
         write_expr(dialect, &join.on_clause, sql, params);
     }
@@ -217,6 +255,21 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
     let mut sql = String::with_capacity(128);
     let mut params = Vec::new();
 
+    if !stmt.ctes.is_empty() {
+        sql.push_str("WITH ");
+        for (idx, cte) in stmt.ctes.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.quote_ident(&cte.name));
+            sql.push_str(" AS (");
+            sql.push_str(&cte.sql);
+            sql.push(')');
+            params.extend(cte.params.iter().cloned());
+        }
+        sql.push(' ');
+    }
+
     if stmt.unions.is_empty() {
         compile_select_core(&dialect, stmt, &mut sql, &mut params, true);
     } else {
@@ -287,6 +340,9 @@ fn compile_insert_uncached(stmt: &Insert) -> Result<CompiledSql> {
         sql.push(')');
     }
 
+    if let Some(oc) = &stmt.on_conflict {
+        append_on_conflict(&dialect, oc, &mut sql, &mut params);
+    }
     append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
     Ok(CompiledSql { sql, params })
 }
@@ -295,7 +351,8 @@ pub fn compile_insert_batch_sql(
     table: &crate::schema::Table,
     col_names: &[String],
     returning: &[ExprNode],
-) -> String {
+    on_conflict: Option<&OnConflictSpec>,
+) -> (String, Vec<SqlValue>) {
     let dialect = SqliteDialect;
     let mut sql = String::with_capacity(128);
     sql.push_str("INSERT INTO ");
@@ -319,9 +376,57 @@ pub fn compile_insert_batch_sql(
         }
         sql.push(')');
     }
-    let mut dummy_params = Vec::new();
-    append_returning(&dialect, returning, &mut sql, &mut dummy_params);
-    sql
+    let mut tail_params = Vec::new();
+    if let Some(oc) = on_conflict {
+        append_on_conflict(&dialect, oc, &mut sql, &mut tail_params);
+    }
+    append_returning(&dialect, returning, &mut sql, &mut tail_params);
+    (sql, tail_params)
+}
+
+fn append_on_conflict(
+    dialect: &SqliteDialect,
+    oc: &OnConflictSpec,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    sql.push_str(" ON CONFLICT");
+    if !oc.index_elements.is_empty() {
+        sql.push_str(" (");
+        for (idx, col) in oc.index_elements.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&dialect.quote_ident(col));
+        }
+        sql.push(')');
+    }
+    match &oc.action {
+        OnConflictAction::DoNothing => sql.push_str(" DO NOTHING"),
+        OnConflictAction::DoUpdate {
+            set_clauses,
+            where_clauses,
+        } => {
+            sql.push_str(" DO UPDATE SET ");
+            for (idx, (col, expr)) in set_clauses.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&dialect.quote_ident(col));
+                sql.push_str(" = ");
+                write_expr(dialect, expr, sql, params);
+            }
+            if !where_clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                for (idx, w) in where_clauses.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(" AND ");
+                    }
+                    write_expr(dialect, w, sql, params);
+                }
+            }
+        }
+    }
 }
 
 fn compile_update_uncached(stmt: &Update) -> Result<CompiledSql> {
@@ -602,6 +707,36 @@ fn write_expr(
             sql.push(')');
             params.extend(sub_params.iter().cloned());
         }
+        ExprNode::Window {
+            func,
+            partition_by,
+            order_by,
+        } => {
+            write_expr(dialect, func, sql, params);
+            sql.push_str(" OVER (");
+            if !partition_by.is_empty() {
+                sql.push_str("PARTITION BY ");
+                for (idx, p) in partition_by.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    write_expr(dialect, p, sql, params);
+                }
+            }
+            if !order_by.is_empty() {
+                if !partition_by.is_empty() {
+                    sql.push(' ');
+                }
+                sql.push_str("ORDER BY ");
+                for (idx, o) in order_by.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    write_expr(dialect, o, sql, params);
+                }
+            }
+            sql.push(')');
+        }
         ExprNode::Raw(raw) => {
             sql.push_str(raw);
         }
@@ -644,6 +779,19 @@ fn collect_expr_tables(node: &ExprNode, out: &mut Vec<String>) {
             }
         }
         ExprNode::InSubquery { expr, .. } => collect_expr_tables(expr, out),
+        ExprNode::Window {
+            func,
+            partition_by,
+            order_by,
+        } => {
+            collect_expr_tables(func, out);
+            for p in partition_by {
+                collect_expr_tables(p, out);
+            }
+            for o in order_by {
+                collect_expr_tables(o, out);
+            }
+        }
         ExprNode::Subquery { .. } | ExprNode::Exists { .. } => {}
         ExprNode::InList { expr, items, .. } => {
             collect_expr_tables(expr, out);
@@ -669,7 +817,6 @@ fn collect_expr_tables(node: &ExprNode, out: &mut Vec<String>) {
     }
 }
 
-// Structural key fingerprinting: ignores literal values while preserving structure & exact bind order.
 fn fingerprint_expr(node: &ExprNode, key: &mut String, params: &mut Vec<SqlValue>) {
     match node {
         ExprNode::Column(c) => {
@@ -841,6 +988,23 @@ fn fingerprint_expr(node: &ExprNode, key: &mut String, params: &mut Vec<SqlValue
             key.push('}');
             params.extend(sub_params.iter().cloned());
         }
+        ExprNode::Window {
+            func,
+            partition_by,
+            order_by,
+        } => {
+            key.push_str("WIN(");
+            fingerprint_expr(func, key, params);
+            key.push_str("|P:");
+            for p in partition_by {
+                fingerprint_expr(p, key, params);
+            }
+            key.push_str("|O:");
+            for o in order_by {
+                fingerprint_expr(o, key, params);
+            }
+            key.push(')');
+        }
         ExprNode::Raw(r) => {
             key.push_str("R{");
             key.push_str(r);
@@ -860,14 +1024,35 @@ fn fingerprint_select_core(
         fingerprint_expr(c, key, params);
     }
     key.push_str("|F:");
-    for t in &stmt.from_tables {
-        key.push_str(t.name());
+    for tr in &stmt.from_tables {
+        key.push_str(tr.table.name());
+        if let Some(a) = &tr.alias {
+            key.push('@');
+            key.push_str(a);
+        }
+        key.push(',');
+    }
+    for cte_n in &stmt.from_ctes {
+        key.push_str("CTE:");
+        key.push_str(cte_n);
         key.push(',');
     }
     key.push_str("|J:");
     for j in &stmt.joins {
         key.push_str(if j.is_outer { "L:" } else { "I:" });
-        key.push_str(j.table.name());
+        match &j.target {
+            JoinTarget::Table(tr) => {
+                key.push_str(tr.table.name());
+                if let Some(a) = &tr.alias {
+                    key.push('@');
+                    key.push_str(a);
+                }
+            }
+            JoinTarget::Cte(c) => {
+                key.push_str("CTE:");
+                key.push_str(&c.name);
+            }
+        }
         key.push('(');
         fingerprint_expr(&j.on_clause, key, params);
         key.push(')');
@@ -901,6 +1086,16 @@ fn fingerprint_select_core(
 }
 
 fn fingerprint_select(stmt: &Select, key: &mut String, params: &mut Vec<SqlValue>) {
+    if !stmt.ctes.is_empty() {
+        key.push_str("WITH|");
+        for cte in &stmt.ctes {
+            key.push_str(&cte.name);
+            key.push('{');
+            key.push_str(&cte.sql);
+            key.push_str("}|");
+            params.extend(cte.params.iter().cloned());
+        }
+    }
     if stmt.unions.is_empty() {
         fingerprint_select_core(stmt, key, params, true);
     } else {
@@ -934,6 +1129,31 @@ fn fingerprint_insert(stmt: &Insert, key: &mut String, params: &mut Vec<SqlValue
             key.push('=');
             fingerprint_expr(val, key, params);
             key.push(',');
+        }
+    }
+    if let Some(oc) = &stmt.on_conflict {
+        key.push_str("|OC:");
+        for el in &oc.index_elements {
+            key.push_str(el);
+            key.push(',');
+        }
+        match &oc.action {
+            OnConflictAction::DoNothing => key.push_str("DN"),
+            OnConflictAction::DoUpdate {
+                set_clauses,
+                where_clauses,
+            } => {
+                key.push_str("DU:");
+                for (c, v) in set_clauses {
+                    key.push_str(c);
+                    key.push('=');
+                    fingerprint_expr(v, key, params);
+                    key.push(',');
+                }
+                for w in where_clauses {
+                    fingerprint_expr(w, key, params);
+                }
+            }
         }
     }
     key.push_str("|R:");
@@ -982,7 +1202,7 @@ mod tests {
     use parking_lot::RwLock;
 
     use super::*;
-    use crate::schema::{Column, ColumnDef, DataType, Table, TableDef};
+    use crate::schema::{Column, ColumnDef, DataType, Table, TableDef, TableRef};
     use crate::sql::ColumnRef;
 
     fn sample_users_table() -> Table {
@@ -1000,6 +1220,8 @@ mod tests {
                 foreign_key: None,
                 table_name: Some("users".into()),
                 table_def: None,
+                alias_of: None,
+                cte_meta: None,
             })),
         };
         let name = Column {
@@ -1016,6 +1238,8 @@ mod tests {
                 foreign_key: None,
                 table_name: Some("users".into()),
                 table_def: None,
+                alias_of: None,
+                cte_meta: None,
             })),
         };
         Table {
@@ -1043,8 +1267,13 @@ mod tests {
                     column: "name".into(),
                 }),
             ],
-            from_tables: vec![table.clone()],
+            from_tables: vec![TableRef {
+                table: table.clone(),
+                alias: None,
+            }],
             referenced_tables: vec![],
+            from_ctes: vec![],
+            ctes: vec![],
             joins: vec![],
             where_clauses: vec![ExprNode::Binary {
                 left: Box::new(ExprNode::Column(ColumnRef {
@@ -1089,8 +1318,10 @@ mod tests {
                 table: Some("users".into()),
                 column: "id".into(),
             })],
-            from_tables: vec![table],
+            from_tables: vec![TableRef { table, alias: None }],
             referenced_tables: vec![],
+            from_ctes: vec![],
+            ctes: vec![],
             joins: vec![],
             where_clauses: vec![ExprNode::InList {
                 expr: Box::new(ExprNode::Column(ColumnRef {
@@ -1112,5 +1343,104 @@ mod tests {
         };
         let compiled = compile_select_cached(&stmt, None).unwrap();
         assert!(compiled.sql.contains("WHERE 1 != 1"));
+    }
+
+    #[test]
+    fn compiles_cte_window_alias_and_on_conflict() {
+        let table = sample_users_table();
+        let cte = Arc::new(crate::schema::CteMeta {
+            name: "ranked_users".into(),
+            sql: "SELECT id, name FROM \"users\" WHERE name = ?".into(),
+            params: vec![SqlValue::Text("Alice".into())],
+        });
+
+        let win_expr = ExprNode::Window {
+            func: Box::new(ExprNode::Function {
+                name: "ROW_NUMBER".into(),
+                args: vec![],
+                distinct: false,
+            }),
+            partition_by: vec![ExprNode::Column(ColumnRef {
+                table: Some("ranked_users".into()),
+                column: "name".into(),
+            })],
+            order_by: vec![ExprNode::OrderBy {
+                expr: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some("ranked_users".into()),
+                    column: "id".into(),
+                })),
+                dir: crate::sql::OrderDir::Desc,
+            }],
+        };
+
+        let stmt = Select {
+            columns: vec![
+                ExprNode::Column(ColumnRef {
+                    table: Some("ranked_users".into()),
+                    column: "id".into(),
+                }),
+                ExprNode::Alias {
+                    expr: Box::new(win_expr),
+                    alias: "rn".into(),
+                },
+            ],
+            from_tables: vec![],
+            referenced_tables: vec![],
+            from_ctes: vec!["ranked_users".into()],
+            ctes: vec![cte],
+            joins: vec![],
+            where_clauses: vec![],
+            group_by: vec![],
+            having: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+            distinct: false,
+            unions: vec![],
+            includes: vec![],
+            orm_model: None,
+        };
+        let compiled = compile_select_cached(&stmt, None).unwrap();
+        assert_eq!(
+            compiled.sql,
+            "WITH \"ranked_users\" AS (SELECT id, name FROM \"users\" WHERE name = ?) \
+             SELECT \"ranked_users\".\"id\", ROW_NUMBER() OVER (PARTITION BY \"ranked_users\".\"name\" ORDER BY \"ranked_users\".\"id\" DESC) AS \"rn\" \
+             FROM \"ranked_users\""
+        );
+        assert_eq!(compiled.params, vec![SqlValue::Text("Alice".into())]);
+
+        let ins = crate::sql::stmt::Insert {
+            table,
+            values: Some(vec![
+                ("id".into(), ExprNode::Literal(SqlValue::Integer(1))),
+                (
+                    "name".into(),
+                    ExprNode::Literal(SqlValue::Text("Bob".into())),
+                ),
+            ]),
+            returning: vec![],
+            on_conflict: Some(crate::sql::stmt::OnConflictSpec {
+                index_elements: vec!["id".into()],
+                action: crate::sql::stmt::OnConflictAction::DoUpdate {
+                    set_clauses: vec![(
+                        "name".into(),
+                        ExprNode::Column(ColumnRef {
+                            table: Some("excluded".into()),
+                            column: "name".into(),
+                        }),
+                    )],
+                    where_clauses: vec![],
+                },
+            }),
+        };
+        let compiled_ins = compile_insert_cached(&ins, None).unwrap();
+        assert_eq!(
+            compiled_ins.sql,
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES (?, ?) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = \"excluded\".\"name\""
+        );
+        assert_eq!(
+            compiled_ins.params,
+            vec![SqlValue::Integer(1), SqlValue::Text("Bob".into())]
+        );
     }
 }

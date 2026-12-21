@@ -19,3 +19,4 @@ nav:
   - Async Support: async.md
   - Migration from SQLAlchemy: migration-from-sqlalchemy.md
   - Architecture: architecture.md
+  - Roadmap: roadmap.md

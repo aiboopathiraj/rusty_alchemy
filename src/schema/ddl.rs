@@ -189,6 +189,8 @@ mod tests {
                 foreign_key: None,
                 table_name: Some("posts".into()),
                 table_def: None,
+                alias_of: None,
+                cte_meta: None,
             })),
         };
         let user_col = Column {
@@ -209,6 +211,8 @@ mod tests {
                 }),
                 table_name: Some("posts".into()),
                 table_def: None,
+                alias_of: None,
+                cte_meta: None,
             })),
         };
         let table = Table {
