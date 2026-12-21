@@ -13,14 +13,16 @@ from rusty_alchemy._core import (
     Select,
     func,
     insert,
-    select,
-    update,
 )
 from rusty_alchemy._orm_sync import (
     cascade_delete_instance,
     eager_load_includes,
+    execute_orm_select,
+    insert_model_row,
     sync_instance_relationships,
+    update_model_row,
 )
+from rusty_alchemy._select import select
 from rusty_alchemy.engine import create_engine
 from rusty_alchemy.event import (
     dispatch_orm_event,
@@ -28,7 +30,14 @@ from rusty_alchemy.event import (
     has_orm_listeners,
 )
 from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
-from rusty_alchemy.model import Model, RelationshipAttr
+from rusty_alchemy.model import (
+    Model,
+    RelationshipAttr,
+    model_is_single_autoinc_pk,
+    model_pk_cols,
+    model_pk_tuple,
+    model_pk_where,
+)
 
 M = TypeVar("M", bound=Model)
 
@@ -186,22 +195,14 @@ class Database:
 
     def scalars(self, stmt: Select | Any) -> ModelScalarResult | Any:
         orm_model = getattr(stmt, "_orm_model", None)
-        res = self.execute(stmt)
         if orm_model is None:
-            return res.scalars()
-
-        instances = res.hydrate_models(
+            return self.execute(stmt).scalars()
+        instances = execute_orm_select(
+            self,
+            stmt,
             orm_model,
-            bool_cols=orm_model.__ra_bool_cols__,
-            json_cols=orm_model.__ra_json_cols__,
-            datetime_cols=orm_model.__ra_datetime_cols__,
-            date_cols=orm_model.__ra_date_cols__,
-            uuid_cols=orm_model.__ra_uuid_cols__,
             db_ref=weakref.ref(self),
         )
-        includes = getattr(stmt, "_includes", [])
-        if includes and instances:
-            self._eager_load_includes(orm_model, instances, includes)
         return ModelScalarResult(instances)
 
     def _eager_load_includes(
@@ -231,60 +232,53 @@ class Database:
         visited.add(obj_id)
 
         cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        table = cls.__table__
-        pk_val = instance.__dict__.get(pk_col) if pk_col else None
+        pks = set(model_pk_cols(cls))
+        pk_where = model_pk_where(cls, instance)
         db_weak = weakref.ref(self)
 
-        if pk_col is not None and pk_val is not None:
+        if pk_where is not None:
             check_update_events = has_orm_listeners(cls, "before_update", "after_update")
             row_exists = True
-            if check_update_events:
+            if check_update_events or getattr(cls, "__ra_poly_kind__", None) == "joined":
+                first_col = model_pk_cols(cls)[0]
                 row_exists = (
                     conn.execute(
-                        select(cls.__ra_columns__[pk_col]).where(
-                            cls.__ra_columns__[pk_col] == pk_val
-                        )
+                        select(cls.__ra_columns__[first_col]).where(pk_where)
                     ).first()
                     is not None
                 )
             if not row_exists:
-                self._insert_single_instance(conn, instance, db_weak)
+                insert_model_row(conn, instance, db_weak)
             else:
                 if check_update_events:
                     dispatch_orm_event("before_update", conn, instance)
                 update_data = {
                     k: instance.__dict__.get(k)
                     for k in cls.__ra_columns__
-                    if k != pk_col
+                    if k not in pks
                 }
                 if update_data:
-                    upd_res = conn.execute(
-                        update(table)
-                        .where(cls.__ra_columns__[pk_col] == pk_val)
-                        .values(update_data)
-                    )
-                    if upd_res.rowcount == 0 and not check_update_events:
-                        self._insert_single_instance(conn, instance, db_weak)
-                    elif upd_res.rowcount > 0 and check_update_events:
+                    rc = update_model_row(conn, instance, update_data)
+                    if rc == 0 and not check_update_events:
+                        insert_model_row(conn, instance, db_weak)
+                    elif rc > 0 and check_update_events:
                         dispatch_orm_event("after_update", conn, instance)
                 else:
+                    first_col = model_pk_cols(cls)[0]
                     exists = (
                         row_exists
                         if check_update_events
                         else conn.execute(
-                            select(cls.__ra_columns__[pk_col]).where(
-                                cls.__ra_columns__[pk_col] == pk_val
-                            )
+                            select(cls.__ra_columns__[first_col]).where(pk_where)
                         ).first()
                         is not None
                     )
                     if not exists:
-                        self._insert_single_instance(conn, instance, db_weak)
+                        insert_model_row(conn, instance, db_weak)
                     elif check_update_events:
                         dispatch_orm_event("after_update", conn, instance)
         else:
-            self._insert_single_instance(conn, instance, db_weak)
+            insert_model_row(conn, instance, db_weak)
 
         instance.__dict__["_ra_db"] = db_weak
         sync_instance_relationships(
@@ -295,32 +289,6 @@ class Database:
             delete_fn=lambda child: cascade_delete_instance(conn, child, db_ref=db_weak),
         )
 
-    def _insert_single_instance(
-        self,
-        conn: Connection,
-        instance: Model,
-        db_weak: weakref.ref[Database],
-    ) -> None:
-        cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        table = cls.__table__
-        dispatch_orm_event("before_insert", conn, instance)
-        payload: dict[str, Any] = {}
-        for col_name in cls.__ra_columns__:
-            val = instance.__dict__.get(col_name)
-            if col_name == pk_col and val is None:
-                continue
-            payload[col_name] = val
-
-        if pk_col is not None:
-            res = conn.execute(insert(table).values(payload).returning(cls.__ra_columns__[pk_col]))
-            new_pk = res.scalar_one()
-            instance.__dict__[pk_col] = new_pk
-        else:
-            conn.execute(insert(table).values(payload))
-        instance.__dict__["_ra_db"] = db_weak
-        dispatch_orm_event("after_insert", conn, instance)
-
     def save_all(self, instances: Sequence[M]) -> list[M]:
         items = list(instances)
         if not items:
@@ -329,14 +297,17 @@ class Database:
         db_weak = weakref.ref(self)
         visited: set[int] = set()
         with self.transaction() as conn:
-            # Group inserts by model class for single-pass Rust batch insert
+            # Group plain single/no-PK inserts for single-pass Rust batch insert
             by_cls_insert: dict[type[Model], list[Model]] = {}
             updates: list[Model] = []
 
             for inst in items:
                 cls = inst.__class__
-                pk_col = cls.__ra_pk_col__
-                if pk_col is None or inst.__dict__.get(pk_col) is None:
+                if (
+                    getattr(cls, "__ra_poly_kind__", None) != "joined"
+                    and model_pk_tuple(inst) is None
+                    and len(model_pk_cols(cls)) <= 1
+                ):
                     by_cls_insert.setdefault(cls, []).append(inst)
                 else:
                     updates.append(inst)
@@ -344,7 +315,8 @@ class Database:
             for cls, group in by_cls_insert.items():
                 for inst in group:
                     dispatch_orm_event("before_insert", conn, inst)
-                pk_col = cls.__ra_pk_col__
+                pks = model_pk_cols(cls)
+                pk_col = pks[0] if len(pks) == 1 and model_is_single_autoinc_pk(cls) else None
                 if pk_col is None:
                     insert_cols = list(cls.__ra_columns__.keys())
                     rows = [{c: inst.__dict__.get(c) for c in insert_cols} for inst in group]
@@ -391,10 +363,10 @@ class Database:
         *,
         include: Any = None,
     ) -> M | None:
-        pk_col = model_cls.__ra_pk_col__
-        if pk_col is None:
+        where_pred = model_pk_where(model_cls, pk)
+        if where_pred is None:
             raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
-        stmt = select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk)
+        stmt = select(model_cls).where(where_pred)
         inc_names = _normalize_includes(include)
         if inc_names:
             stmt = stmt.include(*inc_names)
@@ -533,17 +505,53 @@ class Database:
         return False
 
 
-def selectinload(*relations: Any) -> tuple[str, ...]:
-    """SQLAlchemy-style option marker returning relation names for Select.include()."""
-    return tuple(_normalize_includes(relations))
+class LoadOption:
+    """Chained eager-loading option marker for Select.options() and Select.include()."""
+
+    def __init__(self, paths: tuple[str, ...]) -> None:
+        self._ra_option_strings = list(paths)
+
+    def _chain(self, strategy: str, *relations: Any) -> LoadOption:
+        rel_names = _normalize_includes(relations)
+        chained: list[str] = []
+        for base_path in self._ra_option_strings:
+            clean_base = base_path.split(":", 1)[1] if ":" in base_path else base_path
+            for r in rel_names:
+                prefix = "joined:" if strategy == "joined" else ""
+                if base_path.startswith("joined:") and "." not in clean_base:
+                    if base_path not in chained:
+                        chained.append(base_path)
+                    chained.append(f"{prefix}{clean_base}.{r}")
+                else:
+                    chained.append(f"{clean_base}.{r}")
+        return LoadOption(tuple(chained))
+
+    def selectinload(self, *relations: Any) -> LoadOption:
+        return self._chain("selectin", *relations)
+
+    def joinedload(self, *relations: Any) -> LoadOption:
+        return self._chain("joined", *relations)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._ra_option_strings)
 
 
-joinedload = selectinload
+def selectinload(*relations: Any) -> LoadOption:
+    """Batched selectinload eager-loading option supporting chained sub-paths."""
+    return LoadOption(tuple(_normalize_includes(relations)))
+
+
+def joinedload(*relations: Any) -> LoadOption:
+    """Single-query LEFT OUTER JOIN eager-loading option."""
+    return LoadOption(tuple(f"joined:{name}" for name in _normalize_includes(relations)))
+
+
 subqueryload = selectinload
 
 
 __all__ = [
     "Database",
+    "LoadOption",
     "ModelScalarResult",
     "joinedload",
     "selectinload",

@@ -1,3 +1,3 @@
-from rusty_alchemy.ext import asyncio, hybrid
+from rusty_alchemy.ext import associationproxy, asyncio, hybrid
 
-__all__ = ["asyncio", "hybrid"]
+__all__ = ["associationproxy", "asyncio", "hybrid"]

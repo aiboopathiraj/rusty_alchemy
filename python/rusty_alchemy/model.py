@@ -8,8 +8,9 @@ import uuid
 import weakref
 from typing import Any, Generic, TypeVar, Union, get_args, get_origin
 
-from rusty_alchemy._core import Column, ForeignKey, MetaData, Table
+from rusty_alchemy._core import Column, ForeignKey, MetaData, Table, and_
 from rusty_alchemy.exc import ArgumentError, OperationalError
+from rusty_alchemy.ext.associationproxy import association_proxy
 from rusty_alchemy.ext.hybrid import hybrid_method, hybrid_property
 from rusty_alchemy.types import (
     JSON,
@@ -31,6 +32,84 @@ _MODEL_REGISTRY: dict[str, list[weakref.ref[type[Model]]]] = {}
 
 class Mapped(Generic[T]):
     """Typing-compatible annotation wrapper mirroring SQLAlchemy 2.0 Mapped[T]."""
+
+
+class declared_attr:
+    """Descriptor allowing mixin columns, relationships, or directives per mapped subclass."""
+
+    def __init__(self, fget: typing.Callable[[type[Any]], Any]) -> None:
+        self.fget = fget
+        self.__doc__ = getattr(fget, "__doc__", None)
+        self.__name__ = getattr(fget, "__name__", "")
+
+    @classmethod
+    def directive(cls, fget: typing.Callable[[type[Any]], Any]) -> declared_attr:
+        return cls(fget)
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        target = owner if owner is not None else type(instance)
+        return self.fget(target)
+
+
+def model_pk_cols(model_cls: type[Model]) -> tuple[str, ...]:
+    cols = getattr(model_cls, "__ra_pk_cols__", None)
+    if cols is not None:
+        return tuple(cols)
+    pk = getattr(model_cls, "__ra_pk_col__", None)
+    return (pk,) if pk else ()
+
+
+def model_is_single_autoinc_pk(model_cls: type[Model]) -> bool:
+    pks = model_pk_cols(model_cls)
+    if len(pks) != 1:
+        return False
+    col = model_cls.__ra_columns__.get(pks[0])
+    return bool(col is not None and col.autoincrement)
+
+
+def model_pk_tuple(instance: Model) -> tuple[Any, ...] | None:
+    pks = model_pk_cols(instance.__class__)
+    if not pks:
+        return None
+    vals = [instance.__dict__.get(c) for c in pks]
+    if any(v is None for v in vals):
+        return None
+    return tuple(vals)
+
+
+def model_pk_key(model_cls: type[Model], pk: Any) -> tuple[Any, ...]:
+    pks = model_pk_cols(model_cls)
+    if not pks:
+        raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
+    if len(pks) == 1:
+        if isinstance(pk, typing.Mapping):
+            return (pk[pks[0]],)
+        if isinstance(pk, tuple) and len(pk) == 1:
+            return pk
+        return (pk,)
+    if isinstance(pk, typing.Mapping):
+        return tuple(pk[c] for c in pks)
+    if isinstance(pk, (tuple, list)) and len(pk) == len(pks):
+        return tuple(pk)
+    raise ArgumentError(
+        f"Composite primary key lookup for '{model_cls.__name__}' expected {len(pks)} values {pks}, got {pk!r}"
+    )
+
+
+def model_pk_where(model_cls: type[Model], target: Any) -> Any:
+    pks = model_pk_cols(model_cls)
+    if not pks:
+        return None
+    cols = model_cls.__ra_columns__
+    if isinstance(target, Model):
+        vals = [target.__dict__.get(c) for c in pks]
+        if any(v is None for v in vals):
+            return None
+        key_tuple = tuple(vals)
+    else:
+        key_tuple = model_pk_key(model_cls, target)
+    preds = [cols[c] == v for c, v in zip(pks, key_tuple, strict=True)]
+    return preds[0] if len(preds) == 1 else and_(*preds)
 
 
 class FieldInfo:
@@ -342,7 +421,7 @@ class _RelationshipDescriptor:
                 empty_m2m: list[Any] = []
                 instance.__dict__[name] = empty_m2m
                 return empty_m2m
-            from rusty_alchemy._core import select
+            from rusty_alchemy._select import select
 
             stmt = (
                 select(target_cls)
@@ -545,6 +624,56 @@ def _resolve_annotations(cls: type) -> dict[str, Any]:
     return resolved
 
 
+def _build_col_from_spec(spec: dict[str, Any]) -> Column:
+    return Column(
+        spec["name"],
+        spec["sql_type"],
+        primary_key=spec["primary_key"],
+        autoincrement=spec["autoincrement"],
+        nullable=spec["nullable"],
+        unique=spec["unique"],
+        index=spec["index"],
+        default=spec["default"],
+        server_default=spec["server_default"],
+        foreign_key=spec["foreign_key"],
+    )
+
+
+def _apply_table_metadata(
+    target_cls: type[Any],
+    table: Table,
+    col_map: dict[str, Column],
+    col_specs: dict[str, dict[str, Any]],
+) -> None:
+    bool_cols: list[bool] = []
+    json_cols: list[bool] = []
+    datetime_cols: list[bool] = []
+    date_cols: list[bool] = []
+    uuid_cols: list[bool] = []
+    for cname in col_map:
+        spec = col_specs[cname]
+        type_name = spec["type_name"]
+        py_type = spec["py_type"]
+        bool_cols.append(type_name == "Boolean")
+        json_cols.append(type_name == "JSON")
+        datetime_cols.append(type_name == "DateTime" and py_type is datetime.datetime)
+        date_cols.append(type_name == "Date" or (type_name == "DateTime" and py_type is datetime.date))
+        uuid_cols.append(type_name == "Uuid" or py_type is uuid.UUID)
+
+    target_cls.__table__ = table
+    target_cls.__ra_columns__ = col_map
+    target_cls.__ra_col_specs__ = col_specs
+    target_cls.__ra_bool_cols__ = bool_cols
+    target_cls.__ra_json_cols__ = json_cols
+    target_cls.__ra_datetime_cols__ = datetime_cols
+    target_cls.__ra_date_cols__ = date_cols
+    target_cls.__ra_uuid_cols__ = uuid_cols
+    target_cls.c = table.c
+    target_cls.col = table.c
+    for cname, col in col_map.items():
+        setattr(target_cls, cname, _ColumnDescriptor(col))
+
+
 class ModelMeta(type):
     def __new__(
         mcs,
@@ -572,49 +701,159 @@ class ModelMeta(type):
         metadata: MetaData = existing_md if isinstance(existing_md, MetaData) else Model.metadata
         cls.metadata = metadata  # type: ignore[attr-defined]
 
-        tablename = namespace.get("__tablename__") or _default_tablename(name)
+        # Identify parent mapped Model base (if inheriting from a concrete mapped Model)
+        base_model: type[Model] | None = None
+        for b in cls.__mro__[1:]:
+            if (
+                isinstance(b, type)
+                and issubclass(b, Model)
+                and b is not Model
+                and getattr(b, "__name__", None) != "DeclarativeBase"
+                and not getattr(b, "__dict__", {}).get("__abstract__", False)
+                and hasattr(b, "__table__")
+            ):
+                base_model = b
+                break
+
+        # Evaluate __tablename__ (supporting @declared_attr.directive)
+        raw_tn = namespace.get("__tablename__", _MISSING)
+        if raw_tn is _MISSING:
+            for b in cls.__mro__[1:]:
+                if b in (Model, object) or getattr(b, "__name__", None) == "DeclarativeBase":
+                    continue
+                if "__tablename__" in b.__dict__ and isinstance(b.__dict__["__tablename__"], declared_attr):
+                    raw_tn = b.__dict__["__tablename__"]
+                    break
+        if isinstance(raw_tn, declared_attr):
+            tablename = raw_tn.fget(cls)
+        elif raw_tn is not _MISSING:
+            tablename = str(raw_tn)
+        elif base_model is not None:
+            tablename = base_model.__tablename__
+        else:
+            tablename = _default_tablename(name)
         cls.__tablename__ = tablename  # type: ignore[attr-defined]
+
+        mapper_args = dict(namespace.get("__mapper_args__", {}))
+        poly_root: type[Any] | None = None
+        poly_kind: str | None = None
+        poly_on: str | None = None
+        poly_identity: Any = mapper_args.get("polymorphic_identity")
+
+        if base_model is not None:
+            poly_root = getattr(base_model, "__ra_poly_base__", None) or base_model
+            poly_on = mapper_args.get("polymorphic_on") or getattr(base_model, "__ra_poly_on__", None)
+            poly_kind = "single" if tablename == base_model.__tablename__ else "joined"
+        elif "polymorphic_on" in mapper_args:
+            poly_root = cls
+            poly_on = mapper_args["polymorphic_on"]
+            poly_kind = "single"
 
         annotations = _resolve_annotations(cls)
 
-        # Also catch fields defined with `col = Field(...)` without an annotation
-        attr_names = list(annotations.keys())
-        for k, v in namespace.items():
-            if not k.startswith("_") and isinstance(v, (FieldInfo, RelationshipInfo)) and k not in annotations:
-                attr_names.append(k)
+        # Collect attributes from namespace and non-Model mixins (preserving declaration order)
+        own_mro_sources: list[type[Any]] = []
+        for b in reversed(cls.__mro__):
+            if b is cls or b in (Model, object) or getattr(b, "__name__", None) == "DeclarativeBase":
+                continue
+            if base_model is not None and issubclass(base_model, b):
+                continue
+            own_mro_sources.append(b)
 
-        columns: list[Column] = []
-        col_map: dict[str, Column] = {}
-        field_defs: dict[str, Any] = {}
-        defaults: dict[str, tuple[bool, Any]] = {}  # name -> (is_factory, value)
-        required_fields: set[str] = set()
-        bool_cols: list[bool] = []
-        json_cols: list[bool] = []
-        datetime_cols: list[bool] = []
-        date_cols: list[bool] = []
-        uuid_cols: list[bool] = []
-        relationships: dict[str, RelationshipAttr] = {}
+        attr_names: list[str] = []
+        seen_attr: set[str] = set()
+        if base_model is None:
+            for k in annotations:
+                if k not in seen_attr:
+                    seen_attr.add(k)
+                    attr_names.append(k)
+            for src in own_mro_sources:
+                for k, v in src.__dict__.items():
+                    if not k.startswith("_") and k not in seen_attr and isinstance(
+                        v, (FieldInfo, RelationshipInfo, declared_attr)
+                    ):
+                        seen_attr.add(k)
+                        attr_names.append(k)
+            for k, v in namespace.items():
+                if not k.startswith("_") and k not in seen_attr and isinstance(
+                    v, (FieldInfo, RelationshipInfo, declared_attr)
+                ):
+                    seen_attr.add(k)
+                    attr_names.append(k)
+        else:
+            # Mapped subclass: inspect attributes defined on cls or new mixins on cls
+            local_ann_keys = list(namespace.get("__annotations__", {}).keys())
+            for src in own_mro_sources:
+                for k in getattr(src, "__annotations__", {}):
+                    if k not in seen_attr:
+                        seen_attr.add(k)
+                        attr_names.append(k)
+                for k, v in src.__dict__.items():
+                    if not k.startswith("_") and k not in seen_attr and isinstance(
+                        v, (FieldInfo, RelationshipInfo, declared_attr)
+                    ):
+                        seen_attr.add(k)
+                        attr_names.append(k)
+            for k in local_ann_keys:
+                if not k.startswith("_") and k not in seen_attr:
+                    seen_attr.add(k)
+                    attr_names.append(k)
+            for k, v in namespace.items():
+                if not k.startswith("_") and k not in seen_attr and isinstance(
+                    v, (FieldInfo, RelationshipInfo, declared_attr)
+                ):
+                    seen_attr.add(k)
+                    attr_names.append(k)
+
         hybrids: dict[str, Any] = {}
-        for attr_name, raw_val in namespace.items():
-            if not attr_name.startswith("_") and isinstance(
-                raw_val, (hybrid_property, hybrid_method)
-            ):
-                hybrids[attr_name] = raw_val
+        proxies: set[str] = set()
+        for src in [*own_mro_sources, cls]:
+            src_dict = namespace if src is cls else src.__dict__
+            for attr_name, raw_val in src_dict.items():
+                if attr_name.startswith("_"):
+                    continue
+                if isinstance(raw_val, (hybrid_property, hybrid_method)):
+                    hybrids[attr_name] = raw_val
+                elif isinstance(raw_val, association_proxy):
+                    proxies.add(attr_name)
         for base in bases:
             for attr_name, hval in getattr(base, "__ra_hybrids__", {}).items():
                 hybrids.setdefault(attr_name, hval)
+            proxies.update(getattr(base, "__ra_proxies__", set()))
 
-        pk_col: str | None = None
+        own_columns: list[Column] = []
+        own_col_map: dict[str, Column] = {}
+        own_col_specs: dict[str, dict[str, Any]] = {}
+        field_defs: dict[str, Any] = (
+            dict(getattr(base_model, "__ra_field_defs__", {})) if base_model else {}
+        )
+        defaults: dict[str, tuple[bool, Any]] = (
+            dict(getattr(base_model, "__ra_defaults__", {})) if base_model else {}
+        )
+        required_fields: set[str] = (
+            set(getattr(base_model, "__ra_required__", set())) if base_model else set()
+        )
+        relationships: dict[str, RelationshipAttr] = (
+            dict(getattr(base_model, "__ra_relationships__", {})) if base_model else {}
+        )
 
         for attr_name in attr_names:
-            if attr_name in hybrids:
+            if attr_name in hybrids or attr_name in proxies:
                 continue
             raw_val = namespace.get(attr_name, _MISSING)
             if raw_val is _MISSING:
+                for src in reversed(own_mro_sources):
+                    if attr_name in src.__dict__:
+                        raw_val = src.__dict__[attr_name]
+                        break
+            if raw_val is _MISSING and base_model is None:
                 for base in bases:
                     if hasattr(base, "__ra_field_defs__") and attr_name in base.__ra_field_defs__:
                         raw_val = base.__ra_field_defs__[attr_name]
                         break
+
+            if isinstance(raw_val, declared_attr):
+                raw_val = raw_val.fget(cls)
 
             ann = annotations.get(attr_name)
             if ann is not None and get_origin(ann) is typing.ClassVar:
@@ -644,7 +883,12 @@ class ModelMeta(type):
                 fi = FieldInfo(default=raw_val)
 
             sql_type = fi.col_type if fi.col_type is not None else _python_type_to_sql(py_type)
-            is_nullable = fi.nullable if fi.nullable is not None else (False if fi.primary_key else ann_nullable)
+            is_nullable = (
+                fi.nullable if fi.nullable is not None else (False if fi.primary_key else ann_nullable)
+            )
+            # Single-table inheritance subclass columns should allow NULL unless defaulted
+            if base_model is not None and poly_kind == "single" and fi.nullable is None and not fi.primary_key and fi.default is _MISSING:
+                is_nullable = True
 
             fk_obj: ForeignKey | None = None
             if isinstance(fi.foreign_key, ForeignKey):
@@ -660,61 +904,121 @@ class ModelMeta(type):
             if fi.default is not _MISSING and fi.default is not None and not callable(fi.default):
                 col_default = fi.default
 
-            col = Column(
-                attr_name,
-                sql_type,
-                primary_key=fi.primary_key,
-                autoincrement=fi.autoincrement,
-                nullable=is_nullable,
-                unique=fi.unique,
-                index=fi.index,
-                default=col_default,
-                server_default=fi.server_default,
-                foreign_key=fk_obj,
-            )
-            columns.append(col)
-            col_map[attr_name] = col
-            if fi.primary_key and pk_col is None:
-                pk_col = attr_name
-
             type_name = getattr(getattr(sql_type, "_rust_type", None), "name", "")
-            bool_cols.append(type_name == "Boolean")
-            json_cols.append(type_name == "JSON")
-            datetime_cols.append(type_name == "DateTime" and py_type is datetime.datetime)
-            date_cols.append(type_name == "Date" or (type_name == "DateTime" and py_type is datetime.date))
-            uuid_cols.append(type_name == "Uuid" or py_type is uuid.UUID)
+            spec = {
+                "name": attr_name,
+                "sql_type": sql_type,
+                "type_name": type_name,
+                "py_type": py_type,
+                "primary_key": fi.primary_key,
+                "autoincrement": fi.autoincrement,
+                "nullable": is_nullable,
+                "unique": fi.unique,
+                "index": fi.index,
+                "default": col_default,
+                "server_default": fi.server_default,
+                "foreign_key": fk_obj,
+            }
+            col = _build_col_from_spec(spec)
+            own_columns.append(col)
+            own_col_map[attr_name] = col
+            own_col_specs[attr_name] = spec
 
             if fi.default_factory is not None:
                 defaults[attr_name] = (True, fi.default_factory)
+                required_fields.discard(attr_name)
             elif fi.default is not _MISSING:
                 if callable(fi.default):
                     defaults[attr_name] = (True, fi.default)
                 else:
                     defaults[attr_name] = (False, fi.default)
-            elif fi.primary_key and fi.autoincrement or is_nullable:
+                required_fields.discard(attr_name)
+            elif (fi.primary_key and fi.autoincrement) or is_nullable:
                 defaults[attr_name] = (False, None)
+                required_fields.discard(attr_name)
             else:
                 required_fields.add(attr_name)
 
-        table = Table(tablename, metadata, *columns)
-        cls.__table__ = table  # type: ignore[attr-defined]
-        cls.__ra_columns__ = col_map  # type: ignore[attr-defined]
+        if base_model is not None and poly_kind == "single":
+            # Rebuild shared STI Table cleanly combining base + subclass columns
+            assert poly_root is not None
+            root_specs = dict(getattr(poly_root, "__ra_col_specs__", {}))
+            merged_specs = dict(root_specs)
+            for cname, spec in own_col_specs.items():
+                if cname not in merged_specs:
+                    merged_specs[cname] = spec
+            merged_cols = [_build_col_from_spec(s) for s in merged_specs.values()]
+            merged_table = Table(tablename, metadata, *merged_cols)
+            merged_col_map = {c.name: c for c in merged_cols}
+
+            # Refresh table + columns on root & all STI siblings sharing this table
+            targets_to_refresh = [poly_root]
+            for reg_sub in getattr(poly_root, "__ra_poly_map__", {}).values():
+                if getattr(reg_sub, "__ra_poly_kind__", None) == "single":
+                    targets_to_refresh.append(reg_sub)
+            for tgt in targets_to_refresh:
+                _apply_table_metadata(tgt, merged_table, merged_col_map, merged_specs)
+
+            _apply_table_metadata(cls, merged_table, merged_col_map, merged_specs)
+            cls.__ra_own_columns__ = merged_col_map  # type: ignore[attr-defined]
+        elif base_model is not None and poly_kind == "joined":
+            own_table = Table(tablename, metadata, *own_columns)
+            all_col_map = {**base_model.__ra_columns__, **own_col_map}
+            all_specs = {**getattr(base_model, "__ra_col_specs__", {}), **own_col_specs}
+            _apply_table_metadata(cls, own_table, all_col_map, all_specs)
+            cls.__ra_own_columns__ = own_col_map  # type: ignore[attr-defined]
+        else:
+            table = Table(tablename, metadata, *own_columns)
+            _apply_table_metadata(cls, table, own_col_map, own_col_specs)
+            cls.__ra_own_columns__ = own_col_map  # type: ignore[attr-defined]
+
+        # Recompute PK tuple and enforce required composite PK parts without defaults
+        pk_cols_list = [
+            cname
+            for cname, col in cls.__ra_columns__.items()  # type: ignore[attr-defined]
+            if col.primary_key
+        ]
+        if len(pk_cols_list) > 1:
+            for pk_name in pk_cols_list:
+                spec = cls.__ra_col_specs__[pk_name]  # type: ignore[attr-defined]
+                if spec["default"] is None and not spec["nullable"] and pk_name not in field_defs:
+                    pass
+                fdef = field_defs.get(pk_name)
+                has_explicit_def = (
+                    fdef is not None
+                    and (fdef.default is not _MISSING or fdef.default_factory is not None)
+                )
+                if not has_explicit_def and not spec["nullable"]:
+                    defaults.pop(pk_name, None)
+                    required_fields.add(pk_name)
+
+        if poly_on and poly_identity is not None:
+            defaults[poly_on] = (False, poly_identity)
+            required_fields.discard(poly_on)
+
         cls.__ra_field_defs__ = field_defs  # type: ignore[attr-defined]
-        cls.__ra_pk_col__ = pk_col  # type: ignore[attr-defined]
+        cls.__ra_pk_cols__ = tuple(pk_cols_list)  # type: ignore[attr-defined]
+        cls.__ra_pk_col__ = pk_cols_list[0] if len(pk_cols_list) == 1 else None  # type: ignore[attr-defined]
         cls.__ra_defaults__ = defaults  # type: ignore[attr-defined]
         cls.__ra_required__ = required_fields  # type: ignore[attr-defined]
-        cls.__ra_bool_cols__ = bool_cols  # type: ignore[attr-defined]
-        cls.__ra_json_cols__ = json_cols  # type: ignore[attr-defined]
-        cls.__ra_datetime_cols__ = datetime_cols  # type: ignore[attr-defined]
-        cls.__ra_date_cols__ = date_cols  # type: ignore[attr-defined]
-        cls.__ra_uuid_cols__ = uuid_cols  # type: ignore[attr-defined]
         cls.__ra_relationships__ = relationships  # type: ignore[attr-defined]
         cls.__ra_hybrids__ = hybrids  # type: ignore[attr-defined]
-        cls.c = table.c  # type: ignore[attr-defined]
-        cls.col = table.c  # type: ignore[attr-defined]
+        cls.__ra_proxies__ = proxies  # type: ignore[attr-defined]
+        cls.__ra_poly_base__ = poly_root  # type: ignore[attr-defined]
+        cls.__ra_poly_kind__ = poly_kind  # type: ignore[attr-defined]
+        cls.__ra_poly_on__ = poly_on  # type: ignore[attr-defined]
+        cls.__ra_poly_identity__ = poly_identity  # type: ignore[attr-defined]
+        if poly_kind == "joined" and base_model is not None:
+            cls.__ra_poly_chain__ = [*getattr(base_model, "__ra_poly_chain__", [base_model]), cls]  # type: ignore[attr-defined]
+        else:
+            cls.__ra_poly_chain__ = [cls]  # type: ignore[attr-defined]
 
-        for col_name, col in col_map.items():
-            setattr(cls, col_name, _ColumnDescriptor(col))
+        if poly_root is cls:
+            cls.__ra_poly_map__ = {}  # type: ignore[attr-defined]
+            if poly_identity is not None:
+                cls.__ra_poly_map__[poly_identity] = cls  # type: ignore[attr-defined]
+        elif poly_root is not None and poly_identity is not None:
+            poly_root.__ra_poly_map__[poly_identity] = cls
 
         _MODEL_REGISTRY.setdefault(name, []).append(weakref.ref(cls))  # type: ignore[arg-type]
         return cls
@@ -738,13 +1042,24 @@ class Model(metaclass=ModelMeta):
     __ra_uuid_cols__: list[bool]
     __ra_relationships__: dict[str, RelationshipAttr]
     __ra_hybrids__: dict[str, Any]
+    __ra_proxies__: set[str]
+    __ra_pk_cols__: tuple[str, ...]
+    __ra_own_columns__: dict[str, Column]
+    __ra_col_specs__: dict[str, dict[str, Any]]
+    __ra_poly_base__: type[Any] | None
+    __ra_poly_kind__: str | None
+    __ra_poly_on__: str | None
+    __ra_poly_identity__: Any
+    __ra_poly_map__: dict[Any, type[Model]]
+    __ra_poly_chain__: list[type[Model]]
 
     def __init__(self, **kwargs: Any) -> None:
         cols = self.__class__.__ra_columns__
         rels = self.__class__.__ra_relationships__
         hybrids = self.__class__.__ra_hybrids__
+        proxies = getattr(self.__class__, "__ra_proxies__", set())
         for key in kwargs:
-            if key not in cols and key not in rels and key not in hybrids:
+            if key not in cols and key not in rels and key not in hybrids and key not in proxies:
                 raise TypeError(
                     f"{self.__class__.__name__}() got an unexpected keyword argument '{key}'"
                 )
@@ -766,19 +1081,55 @@ class Model(metaclass=ModelMeta):
             if hybrid_name in kwargs:
                 setattr(self, hybrid_name, kwargs[hybrid_name])
 
+        for proxy_name in proxies:
+            if proxy_name in kwargs:
+                setattr(self, proxy_name, kwargs[proxy_name])
+
         for col_name in cols:
             if col_name not in self.__dict__ and col_name in self.__class__.__ra_required__:
                 raise TypeError(
                     f"{self.__class__.__name__}() missing required argument '{col_name}'"
                 )
 
-    def to_dict(self, *, exclude_none: bool = False) -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        exclude_none: bool = False,
+        include_relationships: bool = False,
+        _seen: set[int] | None = None,
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for col_name in self.__class__.__ra_columns__:
             val = self.__dict__.get(col_name)
             if exclude_none and val is None:
                 continue
             out[col_name] = val
+        if include_relationships:
+            visited = set() if _seen is None else _seen
+            visited.add(id(self))
+            for rel_name in self.__class__.__ra_relationships__:
+                if rel_name not in self.__dict__:
+                    continue
+                rel_val = self.__dict__[rel_name]
+                if isinstance(rel_val, list):
+                    out[rel_name] = [
+                        item.to_dict(
+                            exclude_none=exclude_none,
+                            include_relationships=True,
+                            _seen=visited,
+                        )
+                        if isinstance(item, Model) and id(item) not in visited
+                        else None
+                        for item in rel_val
+                    ]
+                elif isinstance(rel_val, Model) and id(rel_val) not in visited:
+                    out[rel_name] = rel_val.to_dict(
+                        exclude_none=exclude_none,
+                        include_relationships=True,
+                        _seen=visited,
+                    )
+                elif rel_val is None and not exclude_none:
+                    out[rel_name] = None
         return out
 
     @classmethod
@@ -816,5 +1167,11 @@ __all__ = [
     "Mapped",
     "Model",
     "RelationshipAttr",
+    "declared_attr",
+    "model_is_single_autoinc_pk",
+    "model_pk_cols",
+    "model_pk_key",
+    "model_pk_tuple",
+    "model_pk_where",
     "relationship",
 ]

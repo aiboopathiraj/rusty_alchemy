@@ -5,17 +5,29 @@ import weakref
 from collections.abc import Iterator, Sequence
 from typing import Any, ClassVar, TypeVar
 
-from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, insert, update
+from rusty_alchemy._core import Connection, Engine, MetaData, Result, Select, insert
 from rusty_alchemy._orm_sync import (
     capture_rel_snapshot,
     cascade_delete_instance,
-    eager_load_includes,
+    execute_orm_select,
+    insert_model_row,
     sync_instance_relationships,
+    update_model_row,
 )
+from rusty_alchemy._select import select
 from rusty_alchemy.db import Database, ModelScalarResult
 from rusty_alchemy.event import dispatch_orm_event, dispatch_session_event
 from rusty_alchemy.exc import ArgumentError, MultipleResultsFound, NoResultFound
-from rusty_alchemy.model import Field, Mapped, Model
+from rusty_alchemy.model import (
+    Field,
+    Mapped,
+    Model,
+    model_is_single_autoinc_pk,
+    model_pk_cols,
+    model_pk_key,
+    model_pk_tuple,
+    model_pk_where,
+)
 
 M = TypeVar("M", bound=Model)
 
@@ -143,15 +155,13 @@ class Session:
 
     def _track_loaded(self, instance: Model) -> Model:
         cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        if pk_col is not None:
-            pk_val = instance.__dict__.get(pk_col)
-            if pk_val is not None:
-                key = (cls, pk_val)
-                existing = self._identity_map.get(key)
-                if existing is not None and existing is not instance:
-                    return existing
-                self._identity_map[key] = instance
+        pk_val = model_pk_tuple(instance)
+        if pk_val is not None:
+            key = (cls, pk_val)
+            existing = self._identity_map.get(key)
+            if existing is not None and existing is not instance:
+                return existing
+            self._identity_map[key] = instance
         self._snapshots[id(instance)] = {
             c: instance.__dict__.get(c) for c in cls.__ra_columns__
         }
@@ -160,11 +170,9 @@ class Session:
 
     def _drop_tracked(self, instance: Model) -> None:
         cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        if pk_col is not None:
-            pk_val = instance.__dict__.get(pk_col)
-            if pk_val is not None:
-                self._identity_map.pop((cls, pk_val), None)
+        pk_val = model_pk_tuple(instance)
+        if pk_val is not None:
+            self._identity_map.pop((cls, pk_val), None)
         self._snapshots.pop(id(instance), None)
         self._rel_snapshots.pop(id(instance), None)
 
@@ -184,14 +192,12 @@ class Session:
             self._deleted.append(instance)
 
     def get(self, model_cls: type[M], pk: Any) -> M | None:
-        cached = self._identity_map.get((model_cls, pk))
+        pk_key = model_pk_key(model_cls, pk)
+        cached = self._identity_map.get((model_cls, pk_key))
         if cached is not None:
             return cached  # type: ignore[return-value]
-        pk_col = model_cls.__ra_pk_col__
-        if pk_col is None:
-            raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
         return self.scalars(
-            Select_where_pk(model_cls, pk_col, pk)
+            Select_where_pk(model_cls, pk_key)
         ).first()
 
     def execute(self, stmt: Any, params: Any = None) -> _SessionModelResult | Result:
@@ -200,33 +206,19 @@ class Session:
             self.flush()
 
         conn = self._ensure_tx_conn()
-        res = conn.execute(stmt, params)
         orm_model = getattr(stmt, "_orm_model", None)
         if orm_model is None:
-            return res
+            return conn.execute(stmt, params)
 
-        instances = res.hydrate_models(
+        tracked = execute_orm_select(
+            conn,
+            stmt,
             orm_model,
-            bool_cols=orm_model.__ra_bool_cols__,
-            json_cols=orm_model.__ra_json_cols__,
-            datetime_cols=orm_model.__ra_datetime_cols__,
-            date_cols=orm_model.__ra_date_cols__,
-            uuid_cols=orm_model.__ra_uuid_cols__,
             db_ref=weakref.ref(self._db),
+            track_fn=self._track_loaded,
         )
-        tracked = [self._track_loaded(inst) for inst in instances]
-        includes = getattr(stmt, "_includes", [])
-        if includes and tracked:
-            eager_load_includes(
-                conn,
-                orm_model,
-                tracked,
-                includes,
-                db_ref=weakref.ref(self._db),
-                track_fn=self._track_loaded,
-            )
-            for inst in tracked:
-                self._rel_snapshots[id(inst)] = capture_rel_snapshot(inst)
+        for inst in tracked:
+            self._rel_snapshots[id(inst)] = capture_rel_snapshot(inst)
         return _SessionModelResult(tracked)
 
     def scalar(self, stmt: Any, params: Any = None) -> Any:
@@ -246,9 +238,9 @@ class Session:
             if snap is None:
                 continue
             changes: dict[str, Any] = {}
-            pk_col = obj.__class__.__ra_pk_col__
+            pk_set = set(model_pk_cols(obj.__class__))
             for col_name in obj.__class__.__ra_columns__:
-                if col_name == pk_col:
+                if col_name in pk_set:
                     continue
                 curr = obj.__dict__.get(col_name)
                 if curr != snap.get(col_name):
@@ -280,48 +272,28 @@ class Session:
         visited.add(id(instance))
 
         cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        pk_val = instance.__dict__.get(pk_col) if pk_col else None
-        key = (cls, pk_val) if (pk_col is not None and pk_val is not None) else None
+        pk_val = model_pk_tuple(instance)
+        key = (cls, pk_val) if pk_val is not None else None
 
         if key is None or key not in self._identity_map:
-            dispatch_orm_event("before_insert", conn, instance)
-            payload = {
-                c: instance.__dict__.get(c)
-                for c in cls.__ra_columns__
-                if not (c == pk_col and instance.__dict__.get(c) is None)
-            }
-            if pk_col is not None and instance.__dict__.get(pk_col) is None:
-                new_pk = conn.execute(
-                    insert(cls.__table__)
-                    .values(payload)
-                    .returning(cls.__ra_columns__[pk_col])
-                ).scalar_one()
-                instance.__dict__[pk_col] = new_pk
-            else:
-                conn.execute(insert(cls.__table__).values(payload))
-            instance.__dict__["_ra_db"] = db_weak
+            insert_model_row(conn, instance, db_weak)
             self._track_loaded(instance)
-            dispatch_orm_event("after_insert", conn, instance)
         else:
             snap = self._snapshots.get(id(instance), {})
+            pk_set = set(model_pk_cols(cls))
             changes = {
                 c: instance.__dict__.get(c)
                 for c in cls.__ra_columns__
-                if c != pk_col and instance.__dict__.get(c) != snap.get(c)
+                if c not in pk_set and instance.__dict__.get(c) != snap.get(c)
             }
             if changes:
                 dispatch_orm_event("before_update", conn, instance)
                 changes = {
                     c: instance.__dict__.get(c)
                     for c in cls.__ra_columns__
-                    if c != pk_col and instance.__dict__.get(c) != snap.get(c)
+                    if c not in pk_set and instance.__dict__.get(c) != snap.get(c)
                 }
-                conn.execute(
-                    update(cls.__table__)
-                    .where(cls.__ra_columns__[pk_col] == pk_val)
-                    .values(changes)
-                )
+                update_model_row(conn, instance, changes)
                 self._snapshots[id(instance)] = {
                     c: instance.__dict__.get(c) for c in cls.__ra_columns__
                 }
@@ -355,8 +327,14 @@ class Session:
                 by_cls.setdefault(inst.__class__, []).append(inst)
 
             for cls, group in by_cls.items():
-                pk_col = cls.__ra_pk_col__
-                if pk_col is not None and all(i.__dict__.get(pk_col) is None for i in group):
+                pks = model_pk_cols(cls)
+                if (
+                    getattr(cls, "__ra_poly_kind__", None) != "joined"
+                    and len(pks) == 1
+                    and model_is_single_autoinc_pk(cls)
+                    and all(i.__dict__.get(pks[0]) is None for i in group)
+                ):
+                    pk_col = pks[0]
                     for inst in group:
                         dispatch_orm_event("before_insert", conn, inst)
                     insert_cols = [c for c in cls.__ra_columns__ if c != pk_col]
@@ -374,24 +352,8 @@ class Session:
                         inserted_objs.append(inst)
                 else:
                     for inst in group:
-                        dispatch_orm_event("before_insert", conn, inst)
-                        payload = {
-                            c: inst.__dict__.get(c)
-                            for c in cls.__ra_columns__
-                            if not (c == pk_col and inst.__dict__.get(c) is None)
-                        }
-                        if pk_col is not None and inst.__dict__.get(pk_col) is None:
-                            new_pk = conn.execute(
-                                insert(cls.__table__)
-                                .values(payload)
-                                .returning(cls.__ra_columns__[pk_col])
-                            ).scalar_one()
-                            inst.__dict__[pk_col] = new_pk
-                        else:
-                            conn.execute(insert(cls.__table__).values(payload))
-                        inst.__dict__["_ra_db"] = db_weak
+                        insert_model_row(conn, inst, db_weak)
                         self._track_loaded(inst)
-                        dispatch_orm_event("after_insert", conn, inst)
                         visited.add(id(inst))
                         inserted_objs.append(inst)
             self._new.clear()
@@ -399,22 +361,17 @@ class Session:
         # 2. Dirty updates
         for obj, changes in dirty_cols:
             cls = obj.__class__
-            pk_col = cls.__ra_pk_col__
-            if pk_col is None:
+            if not model_pk_cols(cls):
                 continue
-            pk_val = obj.__dict__.get(pk_col)
             dispatch_orm_event("before_update", conn, obj)
             snap = self._snapshots.get(id(obj), {})
+            pk_set = set(model_pk_cols(cls))
             final_changes = {
                 c: obj.__dict__.get(c)
                 for c in cls.__ra_columns__
-                if c != pk_col and obj.__dict__.get(c) != snap.get(c)
+                if c not in pk_set and obj.__dict__.get(c) != snap.get(c)
             } or changes
-            conn.execute(
-                update(cls.__table__)
-                .where(cls.__ra_columns__[pk_col] == pk_val)
-                .values(final_changes)
-            )
+            update_model_row(conn, obj, final_changes)
             self._snapshots[id(obj)] = {c: obj.__dict__.get(c) for c in cls.__ra_columns__}
             dispatch_orm_event("after_update", conn, obj)
 
@@ -465,13 +422,12 @@ class Session:
 
     def refresh(self, instance: Model) -> None:
         cls = instance.__class__
-        pk_col = cls.__ra_pk_col__
-        if pk_col is None:
-            raise ArgumentError(f"Model '{cls.__name__}' does not define a primary_key")
-        pk_val = instance.__dict__.get(pk_col)
-        fresh = self._db.get(cls, pk_val)
+        pk_key = model_pk_tuple(instance)
+        if pk_key is None:
+            raise ArgumentError(f"Model '{cls.__name__}' does not have an assigned primary key")
+        fresh = self._db.get(cls, pk_key)
         if fresh is None:
-            raise NoResultFound(f"Row for {cls.__name__}({pk_col}={pk_val!r}) no longer exists")
+            raise NoResultFound(f"Row for {cls.__name__}({pk_key!r}) no longer exists")
         for col_name in cls.__ra_columns__:
             instance.__dict__[col_name] = fresh.__dict__.get(col_name)
         self._snapshots[id(instance)] = {c: instance.__dict__.get(c) for c in cls.__ra_columns__}
@@ -497,10 +453,9 @@ class Session:
         return False
 
 
-def Select_where_pk(model_cls: type[Model], pk_col: str, pk: Any) -> Select:
-    from rusty_alchemy._core import select
-
-    return select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk)
+def Select_where_pk(model_cls: type[Model], pk: Any) -> Select:
+    where_pred = model_pk_where(model_cls, pk)
+    return select(model_cls).where(where_pred)
 
 
 class sessionmaker:

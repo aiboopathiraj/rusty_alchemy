@@ -8,11 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from rusty_alchemy._core import Connection, Engine, Result, create_engine
+from rusty_alchemy._select import select
 from rusty_alchemy.compat import Session, _SessionModelResult
 from rusty_alchemy.db import Database, ModelScalarResult
 from rusty_alchemy.event import dispatch_session_event
 from rusty_alchemy.exc import ArgumentError
-from rusty_alchemy.model import Model
+from rusty_alchemy.model import Model, model_pk_where
 
 M = TypeVar("M", bound=Model)
 T = TypeVar("T")
@@ -249,12 +250,10 @@ class AsyncSession:
 
     async def get(self, model_cls: type[M], pk: Any, *, include: Any = None) -> M | None:
         if include is not None:
-            from rusty_alchemy._core import select
-
-            pk_col = model_cls.__ra_pk_col__
-            if pk_col is None:
+            where_pred = model_pk_where(model_cls, pk)
+            if where_pred is None:
                 raise ArgumentError(f"Model '{model_cls.__name__}' does not define a primary_key")
-            stmt = select(model_cls).where(model_cls.__ra_columns__[pk_col] == pk).include(include)
+            stmt = select(model_cls).where(where_pred).include(include)
             return (await self.scalars(stmt)).first()
         return await self._run(self._session.get, model_cls, pk)
 

@@ -5,7 +5,7 @@ from typing import Any
 from rusty_alchemy._core import Connection, Engine, Table
 from rusty_alchemy.db import Database
 from rusty_alchemy.exc import ArgumentError
-from rusty_alchemy.model import Model
+from rusty_alchemy.model import Model, model_pk_cols, model_pk_tuple
 
 
 class Inspector:
@@ -90,8 +90,8 @@ class MapperInfo:
         self.columns = model_cls.__table__.c
         self.column_attrs = model_cls.__ra_columns__
         self.relationships = model_cls.__ra_relationships__
-        pk = model_cls.__ra_pk_col__
-        self.primary_key = (model_cls.__ra_columns__[pk],) if pk else ()
+        pks = model_pk_cols(model_cls)
+        self.primary_key = tuple(model_cls.__ra_columns__[pk] for pk in pks)
 
 
 class InstanceState:
@@ -100,9 +100,7 @@ class InstanceState:
     def __init__(self, instance: Model) -> None:
         self.object = instance
         self.class_ = instance.__class__
-        pk_col = self.class_.__ra_pk_col__
-        pk_val = instance.__dict__.get(pk_col) if pk_col else None
-        self.identity = (pk_val,) if pk_val is not None else None
+        self.identity = model_pk_tuple(instance)
         self.persistent = "_ra_db" in instance.__dict__
         self.transient = not self.persistent
         self.detached = False

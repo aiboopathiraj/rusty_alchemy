@@ -1,3 +1,4 @@
+from rusty_alchemy._aliasing import aliased
 from rusty_alchemy._core import (
     CTE,
     AliasedTable,
@@ -22,14 +23,13 @@ from rusty_alchemy._core import (
     not_,
     null,
     or_,
-    select,
     text,
     true,
     union,
     union_all,
     update,
 )
-from rusty_alchemy.orm.aliasing import aliased
+from rusty_alchemy._select import select
 
 __all__ = [
     "AliasedTable",

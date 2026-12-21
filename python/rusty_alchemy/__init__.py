@@ -10,6 +10,7 @@ from rusty_alchemy import (
     sql,
     types,
 )
+from rusty_alchemy._aliasing import aliased
 from rusty_alchemy._core import (
     CTE,
     AliasedTable,
@@ -45,13 +46,13 @@ from rusty_alchemy._core import (
     not_,
     null,
     or_,
-    select,
     text,
     true,
     union,
     union_all,
     update,
 )
+from rusty_alchemy._select import select
 from rusty_alchemy.compat import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from rusty_alchemy.db import Database, ModelScalarResult, joinedload, selectinload, subqueryload
 from rusty_alchemy.engine import URL, create_engine, make_url
@@ -77,8 +78,7 @@ from rusty_alchemy.ext.asyncio import (
 from rusty_alchemy.ext.hybrid import hybrid_method, hybrid_property
 from rusty_alchemy.inspection import inspect
 from rusty_alchemy.migrate import Migrator, Op, diff_schema, migrate_schema
-from rusty_alchemy.model import Field, Model, relationship
-from rusty_alchemy.orm.aliasing import aliased
+from rusty_alchemy.model import Field, Model, declared_attr, relationship
 from rusty_alchemy.types import (
     JSON,
     UUID,
@@ -168,6 +168,7 @@ __all__ = [
     "cast",
     "create_async_engine",
     "create_engine",
+    "declared_attr",
     "delete",
     "desc",
     "dialects",

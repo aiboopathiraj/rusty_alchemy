@@ -374,6 +374,10 @@ impl Select {
         for rel in relations.iter() {
             if let Ok(name) = rel.extract::<String>() {
                 next.includes.push(name);
+            } else if let Ok(opt_list) = rel.getattr("_ra_option_strings") {
+                for item in opt_list.try_iter()? {
+                    next.includes.push(item?.extract::<String>()?);
+                }
             } else if let Ok(name_attr) = rel.getattr("name") {
                 next.includes.push(name_attr.extract::<String>()?);
             } else {
@@ -400,6 +404,10 @@ impl Select {
                     } else if let Ok(name_attr) = item.getattr("name") {
                         next.includes.push(name_attr.extract::<String>()?);
                     }
+                }
+            } else if let Ok(opt_list) = opt.getattr("_ra_option_strings") {
+                for item in opt_list.try_iter()? {
+                    next.includes.push(item?.extract::<String>()?);
                 }
             } else if let Ok(name_attr) = opt.getattr("name") {
                 next.includes.push(name_attr.extract::<String>()?);
@@ -507,6 +515,36 @@ impl Select {
     #[getter]
     pub fn _includes(&self) -> Vec<String> {
         self.includes.clone()
+    }
+
+    pub fn _with_orm_model(&self, model: Option<Py<PyAny>>) -> Self {
+        let mut next = self.clone();
+        next.orm_model = model.map(Arc::new);
+        next
+    }
+
+    pub fn _with_joined_relation(
+        &self,
+        target: &Bound<'_, PyAny>,
+        onclause: &Bound<'_, PyAny>,
+        prefix: &str,
+    ) -> PyResult<Self> {
+        let mut next = self.join(target, Some(onclause), true)?;
+        next.orm_model = None;
+        next.includes.clear();
+        let tr = extract_table_ref(target)?;
+        let alias = tr.effective_name().to_string();
+        for col in &tr.table.inner.columns {
+            let col_name = col.name();
+            next.columns.push(ExprNode::Alias {
+                expr: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some(alias.clone()),
+                    column: col_name.clone(),
+                })),
+                alias: format!("{prefix}{col_name}"),
+            });
+        }
+        Ok(next)
     }
 
     #[pyo3(signature = (dialect=None))]

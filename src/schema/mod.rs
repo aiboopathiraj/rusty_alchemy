@@ -703,12 +703,26 @@ impl Table {
 #[pymethods]
 impl Table {
     #[new]
-    #[pyo3(signature = (name, metadata, *columns))]
+    #[pyo3(signature = (name, metadata, *columns, autoload_with=None))]
     pub fn new(
+        py: Python<'_>,
         name: &str,
-        metadata: Option<PyRefMut<'_, MetaData>>,
+        metadata: Option<&Bound<'_, PyAny>>,
         columns: &Bound<'_, pyo3::types::PyTuple>,
+        autoload_with: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if let Some(bind) = autoload_with {
+            if !bind.is_none() {
+                let schema_mod = py.import("rusty_alchemy.schema")?;
+                let helper = schema_mod.getattr("_reflect_single_table")?;
+                let md_arg = match metadata {
+                    Some(m) => m.as_any().clone(),
+                    None => py.None().into_bound(py),
+                };
+                let tbl_obj = helper.call1((name, md_arg, bind))?;
+                return Ok(tbl_obj.extract::<PyRef<'_, Table>>()?.clone());
+            }
+        }
         let mut cols = Vec::with_capacity(columns.len());
         let mut indexes = Vec::new();
         let mut seen = HashSet::new();
@@ -738,8 +752,11 @@ impl Table {
         }
         let table = Self { inner };
 
-        if let Some(md) = metadata {
-            md.register_table(table.clone())?;
+        if let Some(md_obj) = metadata {
+            if !md_obj.is_none() {
+                let md = md_obj.extract::<PyRef<'_, MetaData>>()?;
+                md.register_table(table.clone())?;
+            }
         }
         Ok(table)
     }
@@ -997,6 +1014,26 @@ impl MetaData {
 
     pub fn clear(&self) {
         self.tables.write().clear();
+    }
+
+    #[pyo3(signature = (bind, *, only=None))]
+    pub fn reflect(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        bind: &Bound<'_, PyAny>,
+        only: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let schema_mod = py.import("rusty_alchemy.schema")?;
+        let reflect_fn = schema_mod.getattr("_reflect_metadata_into")?;
+        match only {
+            Some(o) => {
+                reflect_fn.call1((slf, bind, o))?;
+            }
+            None => {
+                reflect_fn.call1((slf, bind, py.None()))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn __repr__(&self) -> String {
