@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "rusty_alchemy"
-version = "0.3.0"
+version = "1.0.0"
 description = "An easier-than-SQLAlchemy, Rust-backed database toolkit and ORM for Python"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT OR Apache-2.0" }
 keywords = ["orm", "sql", "sqlite", "sqlalchemy", "rust", "pyo3"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "License :: OSI Approved :: Apache Software License",

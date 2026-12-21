@@ -18,19 +18,21 @@ class Article(Model):
     author: Author | None = relationship(back_populates="articles")
 ```
 
-## Batched Eager Loading (`.include()`)
+## Batched Eager Loading (`.include()`) & Single-Query `joinedload`
 
-Avoid N+1 queries with `.include(...)` (or SQLAlchemy-style `.options(selectinload(...))`):
+Avoid N+1 queries with `.include(...)` / `selectinload(...)` (batched `IN` queries, automatically chunked for large key sets) or single-query `LEFT OUTER JOIN` loading via `joinedload(...)`:
 
 ```python
-authors = db.scalars(select(Author).include(Author.articles)).all()
+# 2 batched queries (or nested multi-hop loading):
+authors = db.scalars(
+    select(Author).options(selectinload(Author.articles).selectinload(Article.tags))
+).all()
+
+# Single-query LEFT OUTER JOIN with deduplicated parent hydration:
+authors = db.scalars(select(Author).options(joinedload(Author.articles))).all()
 ```
 
-This runs **2 queries total**:
-1. `SELECT ... FROM authors`
-2. `SELECT ... FROM articles WHERE author_id IN (?, ?, ...)`
-
-Hydrated collections stay attached as plain Python lists/objects after `db.close()`.
+Hydrated collections stay attached as plain Python lists/objects after `db.close()`. Also use `rusty_alchemy.ext.associationproxy.association_proxy` to project attributes directly through association collections.
 
 ## Lazy Loading & Closed-Database Safety
 

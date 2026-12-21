@@ -34,9 +34,12 @@ class UserProfile(Model):
 ## Auto-Generated Helpers
 
 Every `Model` automatically provides:
-- Keyword-checked `__init__(...)` with default and `default_factory` support
+- Keyword-checked `__init__(...)` with default, `default_factory`, and `@hybrid_property` setter support
 - Readable `__repr__()`
-- `instance.to_dict(exclude_none=False)`
+- `instance.to_dict(exclude_none=False, include_relationships=False)` and `instance.model_dump(...)`
 - `Model.from_dict(mapping)`
 - `instance.model_copy(update={...})`
 - Value equality (`a == b`)
+- Single and composite primary keys (`Model` with multiple `primary_key=True` columns, looked up via `db.get(Model, (pk1, pk2))` or dict)
+- Declarative Mixins (`TimestampMixin`) and `@declared_attr` / `@declared_attr.directive`
+- Single-table and joined-table polymorphic inheritance via `__mapper_args__` (`polymorphic_on`, `polymorphic_identity`)

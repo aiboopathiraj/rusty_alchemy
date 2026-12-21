@@ -15,8 +15,11 @@ nav:
   - Models & Fields: models-and-fields.md
   - Queries & Expressions: queries-and-expressions.md
   - Relationships: relationships.md
+  - Migrations & CLI: migrations.md
+  - Multi-Dialect SQL: dialects.md
   - Transactions & Pooling: transactions-and-pooling.md
   - Async Support: async.md
+  - FastAPI & Ecosystem: ecosystem.md
   - Migration from SQLAlchemy: migration-from-sqlalchemy.md
   - Architecture: architecture.md
   - Roadmap: roadmap.md

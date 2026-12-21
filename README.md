@@ -97,7 +97,7 @@ async_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 AsyncSessionLocal = async_sessionmaker(async_engine, expire_on_commit=False)
 ```
 
-Available SQLAlchemy-compatible submodules: `rusty_alchemy.orm`, `rusty_alchemy.ext.asyncio`, `rusty_alchemy.sql`, `rusty_alchemy.schema`, `rusty_alchemy.engine`, `rusty_alchemy.types`, and `rusty_alchemy.exc`.
+Available SQLAlchemy-compatible submodules: `rusty_alchemy.orm`, `rusty_alchemy.ext.asyncio`, `rusty_alchemy.ext.hybrid`, `rusty_alchemy.ext.associationproxy`, `rusty_alchemy.ext.fastapi`, `rusty_alchemy.migrate`, `rusty_alchemy.dialects`, `rusty_alchemy.event`, `rusty_alchemy.sql`, `rusty_alchemy.schema`, `rusty_alchemy.engine`, `rusty_alchemy.types`, and `rusty_alchemy.exc`.
 
 ---
 
@@ -105,12 +105,12 @@ Available SQLAlchemy-compatible submodules: `rusty_alchemy.orm`, `rusty_alchemy.
 
 Measured via [`benches/compare_sqlalchemy.py`](benches/compare_sqlalchemy.py) on SQLite (`:memory:`, 10,000 rows, Python 3.13.7, macOS x86_64, release build, median of 5 runs / 3 runs for the 1,000-query loop):
 
-| Benchmark | SQLAlchemy 2.1.10 | `rusty_alchemy` | Speedup |
+| Benchmark | SQLAlchemy 2.1.10 | `rusty_alchemy` 1.0.0 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Core bulk insert (10,000 rows) | 31.67 ms | 16.94 ms | **1.87x** |
-| Core `SELECT` fetch-all (10,000 tuples) | 33.32 ms | 9.31 ms | **3.58x** |
-| ORM `scalars(select(User)).all()` (10,000 models) | 74.52 ms | 14.59 ms | **5.11x** |
-| 1,000 repeated filtered queries (compile cache) | 277.47 ms | 28.04 ms | **9.90x** |
+| Core bulk insert (10,000 rows) | 33.93 ms | 18.21 ms | **1.86x** |
+| Core `SELECT` fetch-all (10,000 tuples) | 33.77 ms | 10.85 ms | **3.11x** |
+| ORM `scalars(select(User)).all()` (10,000 models) | 85.01 ms | 16.65 ms | **5.11x** |
+| 1,000 repeated filtered queries (compile cache) | 295.04 ms | 42.42 ms | **6.96x** |
 
 ---
 
@@ -143,8 +143,11 @@ Full guides live in [`docs/`](docs/index.md):
 - [Models & Fields](docs/models-and-fields.md)
 - [Queries & Expressions](docs/queries-and-expressions.md)
 - [Relationships](docs/relationships.md)
+- [Migrations & CLI](docs/migrations.md)
+- [Multi-Dialect SQL](docs/dialects.md)
 - [Transactions & Pooling](docs/transactions-and-pooling.md)
 - [Async Support](docs/async.md)
+- [FastAPI & Ecosystem](docs/ecosystem.md)
 - [Migration from SQLAlchemy](docs/migration-from-sqlalchemy.md)
 - [Architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

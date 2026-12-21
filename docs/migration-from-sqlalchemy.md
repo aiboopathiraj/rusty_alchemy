@@ -23,3 +23,9 @@ You can migrate incrementally—`rusty_alchemy` includes SQLAlchemy 2.0 compatib
 | Cascades | `cascade="all, delete-orphan"` | `cascade="all, delete-orphan"` | `cascade="all, delete-orphan"` |
 | Hybrids | `sqlalchemy.ext.hybrid.hybrid_property` | `rusty_alchemy.ext.hybrid.hybrid_property` | `hybrid_property` |
 | Events | `sqlalchemy.event.listens_for` | `rusty_alchemy.event.listens_for` | `event.listens_for` |
+| Migrations | Alembic (`alembic upgrade head`) | `Migrator` / `Op` / `rusty-alchemy migrate` | `db.migrate()` |
+| Reflection | `MetaData.reflect(bind)` / `autoload_with` | `MetaData.reflect(bind)` / `autoload_with` | `inspect(db)` |
+| Inheritance | `__mapper_args__` (STI & JTI) | `__mapper_args__` (STI & JTI) | `__mapper_args__` |
+| Mixins & Proxies | `declared_attr`, `association_proxy` | `declared_attr`, `ext.associationproxy` | `declared_attr` |
+| Joined Eager | `orm.joinedload` | `orm.joinedload` (single SQL JOIN) | `.include(...)` / `joinedload` |
+| Pagination | Manual count + offset | `ext.fastapi.paginate` / `async_paginate` | `db.paginate(...)` |

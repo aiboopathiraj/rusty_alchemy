@@ -56,4 +56,23 @@ async def run() -> None:
         await db.create_tables(Note)
         await db.save(Note(title="Fast async ORM"))
         notes = await db.find(Note, title="Fast async ORM")
+
+## Concurrent Queries & Streaming (`stream`, `stream_scalars`)
+
+Reads outside an active `transaction()` execute concurrently across the GIL-free Rust connection pool, and large query results can be streamed cleanly via `AsyncResultStream`:
+
+```python
+import asyncio
+
+results = await asyncio.gather(
+    db.find(Note, title="Alpha"),
+    db.count(Note),
+)
+
+async for note in await db.stream_scalars(select(Note).order_by(Note.id)):
+    print(note.title)
+
+stream = await session.stream(select(Note.id))
+async for chunk in stream.partitions(100):
+    print(len(chunk))
 ```
