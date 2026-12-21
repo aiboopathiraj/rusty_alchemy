@@ -9,10 +9,8 @@ from typing import Any, TypeVar
 from rusty_alchemy._core import (
     Connection,
     Delete,
-    Engine,
     Result,
     Select,
-    create_engine,
     func,
     insert,
     select,
@@ -23,6 +21,7 @@ from rusty_alchemy._orm_sync import (
     eager_load_includes,
     sync_instance_relationships,
 )
+from rusty_alchemy.engine import create_engine
 from rusty_alchemy.event import (
     dispatch_orm_event,
     dispatch_session_event,
@@ -100,7 +99,7 @@ class Database:
         foreign_keys: bool = True,
         wal_mode: bool = True,
     ) -> None:
-        self.engine: Engine = create_engine(
+        self.engine: Any = create_engine(
             url,
             echo=echo,
             pool_size=pool_size,

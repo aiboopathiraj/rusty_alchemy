@@ -1,5 +1,5 @@
 use crate::dialect::sqlite::SqliteDialect;
-use crate::dialect::Dialect;
+use crate::dialect::{Dialect, DialectKind};
 use crate::error::{Result, RustyAlchemyError};
 use crate::schema::{ColumnDef, Index, Table};
 use crate::value::SqlValue;
@@ -13,13 +13,17 @@ pub fn compile_column_definition(
     let mut line = format!(
         "{} {}",
         dialect.quote_ident(&col.name),
-        col.data_type.to_sqlite_sql()
+        dialect.column_type_sql(&col.data_type, single_pk, single_pk_auto)
     );
 
     if col.primary_key && single_pk {
         line.push_str(" PRIMARY KEY");
         if single_pk_auto {
-            line.push_str(" AUTOINCREMENT");
+            match dialect.kind() {
+                DialectKind::Sqlite => line.push_str(" AUTOINCREMENT"),
+                DialectKind::Mysql => line.push_str(" AUTO_INCREMENT"),
+                DialectKind::Postgres => {}
+            }
         }
     }
 
@@ -34,7 +38,7 @@ pub fn compile_column_definition(
     if let Some(sd) = &col.server_default {
         line.push_str(&format!(" DEFAULT ({sd})"));
     } else if let Some(def) = &col.default {
-        if let Some(lit) = format_default_literal(def) {
+        if let Some(lit) = format_default_literal(dialect, def) {
             line.push_str(&format!(" DEFAULT {lit}"));
         }
     }
@@ -59,7 +63,14 @@ pub fn compile_column_definition(
 }
 
 pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
-    let dialect = SqliteDialect;
+    compile_create_table_for(table, checkfirst, &SqliteDialect)
+}
+
+pub fn compile_create_table_for(
+    table: &Table,
+    checkfirst: bool,
+    dialect: &dyn Dialect,
+) -> Vec<String> {
     let cols = table.column_defs();
     let pk_cols: Vec<&ColumnDef> = cols.iter().filter(|c| c.primary_key).collect();
     let single_pk_auto = pk_cols.len() == 1
@@ -76,7 +87,7 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
 
     for col in &cols {
         defs.push(compile_column_definition(
-            &dialect,
+            dialect,
             col,
             pk_cols.len() == 1,
             single_pk_auto,
@@ -84,7 +95,11 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
 
         if col.index && !col.unique && !col.primary_key {
             let idx_name = format!("ix_{}_{}", table.name(), col.name);
-            let if_ne = if checkfirst { "IF NOT EXISTS " } else { "" };
+            let if_ne = if checkfirst && dialect.kind() != DialectKind::Mysql {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            };
             index_stmts.push(format!(
                 "CREATE INDEX {if_ne}{} ON {} ({})",
                 dialect.quote_ident(&idx_name),
@@ -118,8 +133,13 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
             .iter()
             .map(|c| dialect.quote_ident(&c.name()))
             .collect();
+        let idx_if_ne = if checkfirst && dialect.kind() != DialectKind::Mysql {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
         out.push(format!(
-            "CREATE {uniq}INDEX {if_ne}{} ON {} ({})",
+            "CREATE {uniq}INDEX {idx_if_ne}{} ON {} ({})",
             dialect.quote_ident(&idx.name),
             dialect.quote_ident(table.name()),
             col_list.join(", ")
@@ -129,13 +149,23 @@ pub fn compile_create_table(table: &Table, checkfirst: bool) -> Vec<String> {
 }
 
 pub fn compile_drop_table(table: &Table, checkfirst: bool) -> String {
-    let dialect = SqliteDialect;
+    compile_drop_table_for(table, checkfirst, &SqliteDialect)
+}
+
+pub fn compile_drop_table_for(table: &Table, checkfirst: bool, dialect: &dyn Dialect) -> String {
     let if_ex = if checkfirst { "IF EXISTS " } else { "" };
     format!("DROP TABLE {if_ex}{}", dialect.quote_ident(table.name()))
 }
 
 pub fn compile_create_index(index: &Index, checkfirst: bool) -> Result<String> {
-    let dialect = SqliteDialect;
+    compile_create_index_for(index, checkfirst, &SqliteDialect)
+}
+
+pub fn compile_create_index_for(
+    index: &Index,
+    checkfirst: bool,
+    dialect: &dyn Dialect,
+) -> Result<String> {
     let table_name = index
         .columns
         .first()
@@ -147,7 +177,11 @@ pub fn compile_create_index(index: &Index, checkfirst: bool) -> Result<String> {
             ))
         })?;
     let uniq = if index.unique { "UNIQUE " } else { "" };
-    let if_ne = if checkfirst { "IF NOT EXISTS " } else { "" };
+    let if_ne = if checkfirst && dialect.kind() != DialectKind::Mysql {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
     let col_list: Vec<String> = index
         .columns
         .iter()
@@ -162,15 +196,22 @@ pub fn compile_create_index(index: &Index, checkfirst: bool) -> Result<String> {
 }
 
 pub fn compile_drop_index(index: &Index, checkfirst: bool) -> String {
-    let dialect = SqliteDialect;
-    let if_ex = if checkfirst { "IF EXISTS " } else { "" };
+    compile_drop_index_for(index, checkfirst, &SqliteDialect)
+}
+
+pub fn compile_drop_index_for(index: &Index, checkfirst: bool, dialect: &dyn Dialect) -> String {
+    let if_ex = if checkfirst && dialect.kind() != DialectKind::Mysql {
+        "IF EXISTS "
+    } else {
+        ""
+    };
     format!("DROP INDEX {if_ex}{}", dialect.quote_ident(&index.name))
 }
 
-fn format_default_literal(val: &SqlValue) -> Option<String> {
+fn format_default_literal(dialect: &dyn Dialect, val: &SqlValue) -> Option<String> {
     match val {
         SqlValue::Null => Some("NULL".to_string()),
-        SqlValue::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
+        SqlValue::Bool(b) => Some(dialect.format_bool_literal(*b).to_string()),
         SqlValue::Integer(i) => Some(i.to_string()),
         SqlValue::Real(f) => Some(f.to_string()),
         SqlValue::Text(s) => Some(format!("'{}'", s.replace('\'', "''"))),

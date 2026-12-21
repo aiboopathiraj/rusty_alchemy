@@ -83,12 +83,14 @@ class _SessionModelResult:
 class Session:
     """SQLAlchemy 2.0 compatible Session with identity map, dirty tracking, and Rust hydration."""
 
-    def __init__(self, bind: Engine | Database, *, expire_on_commit: bool = False) -> None:
+    def __init__(self, bind: Any, *, expire_on_commit: bool = False) -> None:
         self.expire_on_commit = expire_on_commit
         if isinstance(bind, Database):
             self._db = bind
             self.engine = bind.engine
-        elif isinstance(bind, Engine):
+        elif isinstance(bind, Engine) or (
+            hasattr(bind, "connect") and hasattr(bind, "dialect_name")
+        ):
             self._db = Database.__new__(Database)
             self._db.engine = bind
             self._db._closed = False

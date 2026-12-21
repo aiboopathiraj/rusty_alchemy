@@ -84,7 +84,12 @@ def test_error_mapping_and_foreign_keys_enabled(memory_engine) -> None:
         create_engine("invalid://url")
 
     with pytest.raises(ArgumentError):
-        create_engine("postgresql://localhost/db")
+        create_engine("oracle://localhost/db")
+
+    pg_eng = create_engine("postgresql://localhost/db")
+    assert pg_eng.dialect_name == "postgresql"
+    my_eng = create_engine("mysql://localhost/db")
+    assert my_eng.dialect_name == "mysql"
 
 
 def test_file_engine_persists_across_connections(tmp_path: Path) -> None:

@@ -34,7 +34,6 @@ from rusty_alchemy._core import (
     between,
     case,
     cast,
-    create_engine,
     delete,
     desc,
     distinct,
@@ -55,7 +54,7 @@ from rusty_alchemy._core import (
 )
 from rusty_alchemy.compat import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from rusty_alchemy.db import Database, ModelScalarResult, joinedload, selectinload, subqueryload
-from rusty_alchemy.engine import URL, make_url
+from rusty_alchemy.engine import URL, create_engine, make_url
 from rusty_alchemy.exc import (
     ArgumentError,
     DatabaseError,

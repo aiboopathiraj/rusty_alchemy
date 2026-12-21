@@ -5,12 +5,14 @@ use parking_lot::RwLock;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::dialect::get_dialect;
 use crate::error::RustyAlchemyError;
 use crate::schema::{
     AliasedTable, Column, ColumnCollection, ColumnDef, CteMeta, DataType, Table, TableRef,
 };
 use crate::sql::compiler::{
-    compile_delete_cached, compile_insert_cached, compile_select_cached, compile_update_cached,
+    compile_delete_cached_for, compile_insert_cached_for, compile_select_cached,
+    compile_select_cached_for, compile_update_cached_for,
 };
 use crate::sql::{extract_expr_node, extract_expr_with_refs, BinaryOp, ColumnRef, Expr, ExprNode};
 use crate::value::SqlValue;
@@ -450,10 +452,13 @@ impl Select {
 
     pub fn cte(&self, name: &str) -> PyResult<CTE> {
         let compiled = compile_select_cached(self, None)?;
+        let mut ast_sel = self.clone();
+        ast_sel.orm_model = None;
         let meta = Arc::new(CteMeta {
             name: name.to_string(),
             sql: compiled.sql,
             params: compiled.params,
+            ast: Some(Box::new(ast_sel)),
         });
         let mut cols = Vec::with_capacity(self.columns.len());
         for (idx, expr) in self.columns.iter().enumerate() {
@@ -504,8 +509,14 @@ impl Select {
         self.includes.clone()
     }
 
-    pub fn compile(&self, py: Python<'_>) -> PyResult<(String, Vec<Py<PyAny>>)> {
-        let compiled = compile_select_cached(self, None)?;
+    #[pyo3(signature = (dialect=None))]
+    pub fn compile(
+        &self,
+        py: Python<'_>,
+        dialect: Option<&str>,
+    ) -> PyResult<(String, Vec<Py<PyAny>>)> {
+        let dia = get_dialect(dialect)?;
+        let compiled = compile_select_cached_for(self, None, dia)?;
         let mut py_params = Vec::with_capacity(compiled.params.len());
         for p in &compiled.params {
             py_params.push(p.to_py(py)?);
@@ -609,6 +620,30 @@ impl Insert {
         Ok(next)
     }
 
+    #[pyo3(signature = (set_=None, **kwargs))]
+    pub fn on_duplicate_key_update(
+        &self,
+        set_: Option<&Bound<'_, PyDict>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let set_clauses = extract_value_pairs(set_, kwargs)?;
+        if set_clauses.is_empty() {
+            return Err(RustyAlchemyError::Argument(
+                "on_duplicate_key_update requires set_ mapping or keyword arguments".to_string(),
+            )
+            .into());
+        }
+        let mut next = self.clone();
+        next.on_conflict = Some(OnConflictSpec {
+            index_elements: Vec::new(),
+            action: OnConflictAction::DoUpdate {
+                set_clauses,
+                where_clauses: Vec::new(),
+            },
+        });
+        Ok(next)
+    }
+
     #[pyo3(signature = (*cols))]
     pub fn returning(&self, cols: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let mut next = self.clone();
@@ -618,8 +653,14 @@ impl Insert {
         Ok(next)
     }
 
-    pub fn compile(&self, py: Python<'_>) -> PyResult<(String, Vec<Py<PyAny>>)> {
-        let compiled = compile_insert_cached(self, None)?;
+    #[pyo3(signature = (dialect=None))]
+    pub fn compile(
+        &self,
+        py: Python<'_>,
+        dialect: Option<&str>,
+    ) -> PyResult<(String, Vec<Py<PyAny>>)> {
+        let dia = get_dialect(dialect)?;
+        let compiled = compile_insert_cached_for(self, None, dia)?;
         let mut py_params = Vec::with_capacity(compiled.params.len());
         for p in &compiled.params {
             py_params.push(p.to_py(py)?);
@@ -674,8 +715,14 @@ impl Update {
         Ok(next)
     }
 
-    pub fn compile(&self, py: Python<'_>) -> PyResult<(String, Vec<Py<PyAny>>)> {
-        let compiled = compile_update_cached(self, None)?;
+    #[pyo3(signature = (dialect=None))]
+    pub fn compile(
+        &self,
+        py: Python<'_>,
+        dialect: Option<&str>,
+    ) -> PyResult<(String, Vec<Py<PyAny>>)> {
+        let dia = get_dialect(dialect)?;
+        let compiled = compile_update_cached_for(self, None, dia)?;
         let mut py_params = Vec::with_capacity(compiled.params.len());
         for p in &compiled.params {
             py_params.push(p.to_py(py)?);
@@ -717,8 +764,14 @@ impl Delete {
         Ok(next)
     }
 
-    pub fn compile(&self, py: Python<'_>) -> PyResult<(String, Vec<Py<PyAny>>)> {
-        let compiled = compile_delete_cached(self, None)?;
+    #[pyo3(signature = (dialect=None))]
+    pub fn compile(
+        &self,
+        py: Python<'_>,
+        dialect: Option<&str>,
+    ) -> PyResult<(String, Vec<Py<PyAny>>)> {
+        let dia = get_dialect(dialect)?;
+        let compiled = compile_delete_cached_for(self, None, dia)?;
         let mut py_params = Vec::with_capacity(compiled.params.len());
         for p in &compiled.params {
             py_params.push(p.to_py(py)?);

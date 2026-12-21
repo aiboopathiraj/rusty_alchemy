@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::dialect::sqlite::SqliteDialect;
-use crate::dialect::Dialect;
+use crate::dialect::{ConflictStyle, Dialect, DialectKind};
 use crate::error::{Result, RustyAlchemyError};
 use crate::sql::cache::SqlCompileCache;
 use crate::sql::stmt::{
@@ -20,76 +20,116 @@ pub fn compile_select_cached(
     stmt: &Select,
     cache: Option<&SqlCompileCache>,
 ) -> Result<CompiledSql> {
+    compile_select_cached_for(stmt, cache, &SqliteDialect)
+}
+
+pub fn compile_select_cached_for(
+    stmt: &Select,
+    cache: Option<&SqlCompileCache>,
+    dialect: &dyn Dialect,
+) -> Result<CompiledSql> {
     if let Some(c) = cache {
         let mut key = String::with_capacity(128);
+        key.push_str(dialect.name());
+        key.push('|');
         let mut params = Vec::new();
         fingerprint_select(stmt, &mut key, &mut params);
         if let Some(sql) = c.get(&key) {
             return Ok(CompiledSql { sql, params });
         }
-        let compiled = compile_select_uncached(stmt)?;
+        let compiled = compile_select_uncached_for(stmt, dialect)?;
         c.insert(key, compiled.sql.clone());
         return Ok(compiled);
     }
-    compile_select_uncached(stmt)
+    compile_select_uncached_for(stmt, dialect)
 }
 
 pub fn compile_insert_cached(
     stmt: &Insert,
     cache: Option<&SqlCompileCache>,
 ) -> Result<CompiledSql> {
+    compile_insert_cached_for(stmt, cache, &SqliteDialect)
+}
+
+pub fn compile_insert_cached_for(
+    stmt: &Insert,
+    cache: Option<&SqlCompileCache>,
+    dialect: &dyn Dialect,
+) -> Result<CompiledSql> {
     if let Some(c) = cache {
         let mut key = String::with_capacity(96);
+        key.push_str(dialect.name());
+        key.push('|');
         let mut params = Vec::new();
         fingerprint_insert(stmt, &mut key, &mut params);
         if let Some(sql) = c.get(&key) {
             return Ok(CompiledSql { sql, params });
         }
-        let compiled = compile_insert_uncached(stmt)?;
+        let compiled = compile_insert_uncached_for(stmt, dialect)?;
         c.insert(key, compiled.sql.clone());
         return Ok(compiled);
     }
-    compile_insert_uncached(stmt)
+    compile_insert_uncached_for(stmt, dialect)
 }
 
 pub fn compile_update_cached(
     stmt: &Update,
     cache: Option<&SqlCompileCache>,
 ) -> Result<CompiledSql> {
+    compile_update_cached_for(stmt, cache, &SqliteDialect)
+}
+
+pub fn compile_update_cached_for(
+    stmt: &Update,
+    cache: Option<&SqlCompileCache>,
+    dialect: &dyn Dialect,
+) -> Result<CompiledSql> {
     if let Some(c) = cache {
         let mut key = String::with_capacity(96);
+        key.push_str(dialect.name());
+        key.push('|');
         let mut params = Vec::new();
         fingerprint_update(stmt, &mut key, &mut params);
         if let Some(sql) = c.get(&key) {
             return Ok(CompiledSql { sql, params });
         }
-        let compiled = compile_update_uncached(stmt)?;
+        let compiled = compile_update_uncached_for(stmt, dialect)?;
         c.insert(key, compiled.sql.clone());
         return Ok(compiled);
     }
-    compile_update_uncached(stmt)
+    compile_update_uncached_for(stmt, dialect)
 }
 
 pub fn compile_delete_cached(
     stmt: &Delete,
     cache: Option<&SqlCompileCache>,
 ) -> Result<CompiledSql> {
+    compile_delete_cached_for(stmt, cache, &SqliteDialect)
+}
+
+pub fn compile_delete_cached_for(
+    stmt: &Delete,
+    cache: Option<&SqlCompileCache>,
+    dialect: &dyn Dialect,
+) -> Result<CompiledSql> {
     if let Some(c) = cache {
         let mut key = String::with_capacity(96);
+        key.push_str(dialect.name());
+        key.push('|');
         let mut params = Vec::new();
         fingerprint_delete(stmt, &mut key, &mut params);
         if let Some(sql) = c.get(&key) {
             return Ok(CompiledSql { sql, params });
         }
-        let compiled = compile_delete_uncached(stmt)?;
+        let compiled = compile_delete_uncached_for(stmt, dialect)?;
         c.insert(key, compiled.sql.clone());
         return Ok(compiled);
     }
-    compile_delete_uncached(stmt)
+    compile_delete_uncached_for(stmt, dialect)
 }
 
 fn compile_select_core(
-    dialect: &SqliteDialect,
+    dialect: &dyn Dialect,
     stmt: &Select,
     sql: &mut String,
     params: &mut Vec<SqlValue>,
@@ -241,7 +281,7 @@ fn compile_select_core(
 
         if let Some(offset) = stmt.offset {
             if stmt.limit.is_none() {
-                sql.push_str(" LIMIT -1");
+                sql.push_str(dialect.offset_only_prefix());
             }
             sql.push_str(" OFFSET ");
             sql.push_str(&dialect.placeholder(params.len() + 1));
@@ -250,11 +290,12 @@ fn compile_select_core(
     }
 }
 
-fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
-    let dialect = SqliteDialect;
-    let mut sql = String::with_capacity(128);
-    let mut params = Vec::new();
-
+fn compile_select_into(
+    stmt: &Select,
+    dialect: &dyn Dialect,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
     if !stmt.ctes.is_empty() {
         sql.push_str("WITH ");
         for (idx, cte) in stmt.ctes.iter().enumerate() {
@@ -263,20 +304,24 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
             }
             sql.push_str(&dialect.quote_ident(&cte.name));
             sql.push_str(" AS (");
-            sql.push_str(&cte.sql);
+            if let Some(ast) = &cte.ast {
+                compile_select_into(ast, dialect, sql, params);
+            } else {
+                sql.push_str(&cte.sql);
+                params.extend(cte.params.iter().cloned());
+            }
             sql.push(')');
-            params.extend(cte.params.iter().cloned());
         }
         sql.push(' ');
     }
 
     if stmt.unions.is_empty() {
-        compile_select_core(&dialect, stmt, &mut sql, &mut params, true);
+        compile_select_core(dialect, stmt, sql, params, true);
     } else {
-        compile_select_core(&dialect, stmt, &mut sql, &mut params, false);
+        compile_select_core(dialect, stmt, sql, params, false);
         for (is_all, other) in &stmt.unions {
             sql.push_str(if *is_all { " UNION ALL " } else { " UNION " });
-            compile_select_core(&dialect, other, &mut sql, &mut params, true);
+            compile_select_core(dialect, other, sql, params, true);
         }
         if !stmt.order_by.is_empty() {
             sql.push_str(" ORDER BY ");
@@ -284,7 +329,7 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
                 if idx > 0 {
                     sql.push_str(", ");
                 }
-                write_expr(&dialect, o, &mut sql, &mut params);
+                write_expr(dialect, o, sql, params);
             }
         }
         if let Some(limit) = stmt.limit {
@@ -294,19 +339,23 @@ fn compile_select_uncached(stmt: &Select) -> Result<CompiledSql> {
         }
         if let Some(offset) = stmt.offset {
             if stmt.limit.is_none() {
-                sql.push_str(" LIMIT -1");
+                sql.push_str(dialect.offset_only_prefix());
             }
             sql.push_str(" OFFSET ");
             sql.push_str(&dialect.placeholder(params.len() + 1));
             params.push(SqlValue::Integer(offset));
         }
     }
+}
 
+fn compile_select_uncached_for(stmt: &Select, dialect: &dyn Dialect) -> Result<CompiledSql> {
+    let mut sql = String::with_capacity(128);
+    let mut params = Vec::new();
+    compile_select_into(stmt, dialect, &mut sql, &mut params);
     Ok(CompiledSql { sql, params })
 }
 
-fn compile_insert_uncached(stmt: &Insert) -> Result<CompiledSql> {
-    let dialect = SqliteDialect;
+fn compile_insert_uncached_for(stmt: &Insert, dialect: &dyn Dialect) -> Result<CompiledSql> {
     let pairs = stmt.values.as_ref().ok_or_else(|| {
         RustyAlchemyError::Argument(
             "Insert statement has no values(); pass values(...) or execute(insert(table), rows)"
@@ -335,15 +384,22 @@ fn compile_insert_uncached(stmt: &Insert) -> Result<CompiledSql> {
             if idx > 0 {
                 sql.push_str(", ");
             }
-            write_expr(&dialect, val_expr, &mut sql, &mut params);
+            write_expr(dialect, val_expr, &mut sql, &mut params);
         }
         sql.push(')');
     }
 
     if let Some(oc) = &stmt.on_conflict {
-        append_on_conflict(&dialect, oc, &mut sql, &mut params);
+        let fallback_col = stmt
+            .table
+            .inner
+            .columns
+            .first()
+            .map(|c| c.name())
+            .unwrap_or_else(|| "id".to_string());
+        append_on_conflict(dialect, &fallback_col, oc, &mut sql, &mut params);
     }
-    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    append_returning(dialect, &stmt.returning, &mut sql, &mut params);
     Ok(CompiledSql { sql, params })
 }
 
@@ -353,7 +409,16 @@ pub fn compile_insert_batch_sql(
     returning: &[ExprNode],
     on_conflict: Option<&OnConflictSpec>,
 ) -> (String, Vec<SqlValue>) {
-    let dialect = SqliteDialect;
+    compile_insert_batch_sql_for(table, col_names, returning, on_conflict, &SqliteDialect)
+}
+
+pub fn compile_insert_batch_sql_for(
+    table: &crate::schema::Table,
+    col_names: &[String],
+    returning: &[ExprNode],
+    on_conflict: Option<&OnConflictSpec>,
+    dialect: &dyn Dialect,
+) -> (String, Vec<SqlValue>) {
     let mut sql = String::with_capacity(128);
     sql.push_str("INSERT INTO ");
     sql.push_str(&dialect.quote_ident(table.name()));
@@ -378,18 +443,58 @@ pub fn compile_insert_batch_sql(
     }
     let mut tail_params = Vec::new();
     if let Some(oc) = on_conflict {
-        append_on_conflict(&dialect, oc, &mut sql, &mut tail_params);
+        let fallback_col = table
+            .inner
+            .columns
+            .first()
+            .map(|c| c.name())
+            .unwrap_or_else(|| "id".to_string());
+        append_on_conflict(dialect, &fallback_col, oc, &mut sql, &mut tail_params);
     }
-    append_returning(&dialect, returning, &mut sql, &mut tail_params);
+    append_returning(dialect, returning, &mut sql, &mut tail_params);
     (sql, tail_params)
 }
 
 fn append_on_conflict(
-    dialect: &SqliteDialect,
+    dialect: &dyn Dialect,
+    fallback_col: &str,
     oc: &OnConflictSpec,
     sql: &mut String,
     params: &mut Vec<SqlValue>,
 ) {
+    if dialect.conflict_style() == ConflictStyle::OnDuplicateKey {
+        match &oc.action {
+            OnConflictAction::DoNothing => {
+                let target = oc
+                    .index_elements
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or(fallback_col);
+                let q = dialect.quote_ident(target);
+                sql.push_str(&format!(" ON DUPLICATE KEY UPDATE {q} = {q}"));
+            }
+            OnConflictAction::DoUpdate { set_clauses, .. } => {
+                sql.push_str(" ON DUPLICATE KEY UPDATE ");
+                for (idx, (col, expr)) in set_clauses.iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&dialect.quote_ident(col));
+                    sql.push_str(" = ");
+                    match expr {
+                        ExprNode::Column(c) if c.table.as_deref() == Some("excluded") => {
+                            sql.push_str("VALUES(");
+                            sql.push_str(&dialect.quote_ident(&c.column));
+                            sql.push(')');
+                        }
+                        _ => write_expr(dialect, expr, sql, params),
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     sql.push_str(" ON CONFLICT");
     if !oc.index_elements.is_empty() {
         sql.push_str(" (");
@@ -429,13 +534,12 @@ fn append_on_conflict(
     }
 }
 
-fn compile_update_uncached(stmt: &Update) -> Result<CompiledSql> {
+fn compile_update_uncached_for(stmt: &Update, dialect: &dyn Dialect) -> Result<CompiledSql> {
     if stmt.values.is_empty() {
         return Err(RustyAlchemyError::Argument(
             "Update statement requires at least one column in .values(...)".to_string(),
         ));
     }
-    let dialect = SqliteDialect;
     let mut sql = String::with_capacity(128);
     let mut params = Vec::new();
 
@@ -449,7 +553,7 @@ fn compile_update_uncached(stmt: &Update) -> Result<CompiledSql> {
         }
         sql.push_str(&dialect.quote_ident(col));
         sql.push_str(" = ");
-        write_expr(&dialect, val_expr, &mut sql, &mut params);
+        write_expr(dialect, val_expr, &mut sql, &mut params);
     }
 
     if !stmt.where_clauses.is_empty() {
@@ -458,16 +562,15 @@ fn compile_update_uncached(stmt: &Update) -> Result<CompiledSql> {
             if idx > 0 {
                 sql.push_str(" AND ");
             }
-            write_expr(&dialect, w, &mut sql, &mut params);
+            write_expr(dialect, w, &mut sql, &mut params);
         }
     }
 
-    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    append_returning(dialect, &stmt.returning, &mut sql, &mut params);
     Ok(CompiledSql { sql, params })
 }
 
-fn compile_delete_uncached(stmt: &Delete) -> Result<CompiledSql> {
-    let dialect = SqliteDialect;
+fn compile_delete_uncached_for(stmt: &Delete, dialect: &dyn Dialect) -> Result<CompiledSql> {
     let mut sql = String::with_capacity(96);
     let mut params = Vec::new();
 
@@ -480,16 +583,16 @@ fn compile_delete_uncached(stmt: &Delete) -> Result<CompiledSql> {
             if idx > 0 {
                 sql.push_str(" AND ");
             }
-            write_expr(&dialect, w, &mut sql, &mut params);
+            write_expr(dialect, w, &mut sql, &mut params);
         }
     }
 
-    append_returning(&dialect, &stmt.returning, &mut sql, &mut params);
+    append_returning(dialect, &stmt.returning, &mut sql, &mut params);
     Ok(CompiledSql { sql, params })
 }
 
 fn append_returning(
-    dialect: &SqliteDialect,
+    dialect: &dyn Dialect,
     returning: &[ExprNode],
     sql: &mut String,
     params: &mut Vec<SqlValue>,
@@ -506,7 +609,7 @@ fn append_returning(
 }
 
 fn write_expr(
-    dialect: &SqliteDialect,
+    dialect: &dyn Dialect,
     node: &ExprNode,
     sql: &mut String,
     params: &mut Vec<SqlValue>,
@@ -514,8 +617,12 @@ fn write_expr(
     match node {
         ExprNode::Column(c) => {
             if let Some(t) = &c.table {
-                sql.push_str(&dialect.quote_ident(t));
-                sql.push('.');
+                if dialect.kind() == DialectKind::Postgres && t == "excluded" {
+                    sql.push_str("EXCLUDED.");
+                } else {
+                    sql.push_str(&dialect.quote_ident(t));
+                    sql.push('.');
+                }
             }
             sql.push_str(&dialect.quote_ident(&c.column));
         }
@@ -524,6 +631,14 @@ fn write_expr(
             params.push(val.clone());
         }
         ExprNode::Binary { left, op, right } => {
+            if *op == BinaryOp::Concat && dialect.concat_as_function() {
+                sql.push_str("CONCAT(");
+                write_expr(dialect, left, sql, params);
+                sql.push_str(", ");
+                write_expr(dialect, right, sql, params);
+                sql.push(')');
+                return;
+            }
             let wrap_l = matches!(
                 left.as_ref(),
                 ExprNode::Binary {
@@ -612,11 +727,17 @@ fn write_expr(
             sql.push_str(&format!(" ESCAPE '{escape}'"));
         }
         ExprNode::ILike { expr, pattern } => {
-            sql.push_str("LOWER(");
-            write_expr(dialect, expr, sql, params);
-            sql.push_str(") LIKE LOWER(");
-            write_expr(dialect, pattern, sql, params);
-            sql.push(')');
+            if dialect.supports_ilike() {
+                write_expr(dialect, expr, sql, params);
+                sql.push_str(" ILIKE ");
+                write_expr(dialect, pattern, sql, params);
+            } else {
+                sql.push_str("LOWER(");
+                write_expr(dialect, expr, sql, params);
+                sql.push_str(") LIKE LOWER(");
+                write_expr(dialect, pattern, sql, params);
+                sql.push(')');
+            }
         }
         ExprNode::Function {
             name,
@@ -1352,6 +1473,7 @@ mod tests {
             name: "ranked_users".into(),
             sql: "SELECT id, name FROM \"users\" WHERE name = ?".into(),
             params: vec![SqlValue::Text("Alice".into())],
+            ast: None,
         });
 
         let win_expr = ExprNode::Window {
@@ -1441,6 +1563,101 @@ mod tests {
         assert_eq!(
             compiled_ins.params,
             vec![SqlValue::Integer(1), SqlValue::Text("Bob".into())]
+        );
+    }
+
+    #[test]
+    fn compiles_postgres_and_mysql_dialects_and_isolates_cache() {
+        let table = sample_users_table();
+        let cache = SqlCompileCache::default();
+        let pg = crate::dialect::get_dialect(Some("postgresql")).unwrap();
+        let my = crate::dialect::get_dialect(Some("mysql")).unwrap();
+
+        let sel = Select {
+            columns: vec![ExprNode::Binary {
+                left: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "name".into(),
+                })),
+                op: BinaryOp::Concat,
+                right: Box::new(ExprNode::Literal(SqlValue::Text("!".into()))),
+            }],
+            from_tables: vec![TableRef {
+                table: table.clone(),
+                alias: None,
+            }],
+            referenced_tables: vec![],
+            from_ctes: vec![],
+            ctes: vec![],
+            joins: vec![],
+            where_clauses: vec![ExprNode::ILike {
+                expr: Box::new(ExprNode::Column(ColumnRef {
+                    table: Some("users".into()),
+                    column: "name".into(),
+                })),
+                pattern: Box::new(ExprNode::Literal(SqlValue::Text("a%".into()))),
+            }],
+            group_by: vec![],
+            having: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: Some(5),
+            distinct: false,
+            unions: vec![],
+            includes: vec![],
+            orm_model: None,
+        };
+
+        let pg_sql = compile_select_cached_for(&sel, Some(&cache), pg).unwrap();
+        assert_eq!(
+            pg_sql.sql,
+            "SELECT \"users\".\"name\" || $1 FROM \"users\" WHERE \"users\".\"name\" ILIKE $2 OFFSET $3"
+        );
+        assert_eq!(pg_sql.params.len(), 3);
+
+        let my_sql = compile_select_cached_for(&sel, Some(&cache), my).unwrap();
+        assert_eq!(
+            my_sql.sql,
+            "SELECT CONCAT(`users`.`name`, ?) FROM `users` WHERE LOWER(`users`.`name`) LIKE LOWER(?) LIMIT 18446744073709551615 OFFSET ?"
+        );
+        assert_eq!(cache.stats().2, 2);
+
+        let ins = crate::sql::stmt::Insert {
+            table,
+            values: Some(vec![
+                ("id".into(), ExprNode::Literal(SqlValue::Integer(1))),
+                (
+                    "name".into(),
+                    ExprNode::Literal(SqlValue::Text("Bob".into())),
+                ),
+            ]),
+            returning: vec![ExprNode::Column(ColumnRef {
+                table: Some("users".into()),
+                column: "id".into(),
+            })],
+            on_conflict: Some(crate::sql::stmt::OnConflictSpec {
+                index_elements: vec!["id".into()],
+                action: crate::sql::stmt::OnConflictAction::DoUpdate {
+                    set_clauses: vec![(
+                        "name".into(),
+                        ExprNode::Column(ColumnRef {
+                            table: Some("excluded".into()),
+                            column: "name".into(),
+                        }),
+                    )],
+                    where_clauses: vec![],
+                },
+            }),
+        };
+        let pg_ins = compile_insert_cached_for(&ins, None, pg).unwrap();
+        assert_eq!(
+            pg_ins.sql,
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING \"users\".\"id\""
+        );
+        let my_ins = compile_insert_cached_for(&ins, None, my).unwrap();
+        assert_eq!(
+            my_ins.sql,
+            "INSERT INTO `users` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"
         );
     }
 }

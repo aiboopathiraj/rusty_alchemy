@@ -151,11 +151,21 @@ impl ForeignKey {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CteMeta {
     pub name: String,
     pub sql: String,
     pub params: Vec<SqlValue>,
+    pub ast: Option<Box<crate::sql::stmt::Select>>,
+}
+
+impl std::fmt::Debug for CteMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CteMeta")
+            .field("name", &self.name)
+            .field("sql", &self.sql)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -436,15 +446,21 @@ impl Column {
         self.def.read().foreign_key.clone()
     }
 
-    #[pyo3(signature = (single_pk=false, single_pk_auto=false))]
-    pub fn ddl_clause(&self, single_pk: bool, single_pk_auto: bool) -> String {
+    #[pyo3(signature = (single_pk=false, single_pk_auto=false, dialect=None))]
+    pub fn ddl_clause(
+        &self,
+        single_pk: bool,
+        single_pk_auto: bool,
+        dialect: Option<&str>,
+    ) -> PyResult<String> {
         let d = self.def.read();
-        ddl::compile_column_definition(
-            &crate::dialect::sqlite::SqliteDialect,
+        let dia = crate::dialect::get_dialect(dialect)?;
+        Ok(ddl::compile_column_definition(
+            dia,
             &d,
             single_pk,
             single_pk_auto,
-        )
+        ))
     }
 
     pub fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -752,19 +768,22 @@ impl Table {
         bind: &Bound<'_, PyAny>,
         checkfirst: bool,
     ) -> PyResult<()> {
-        let stmts = ddl::compile_create_table(self, checkfirst);
+        let dia = bind_dialect(bind)?;
+        let stmts = ddl::compile_create_table_for(self, checkfirst, dia);
         exec_ddl_statements(py, bind, &stmts)
     }
 
     #[pyo3(signature = (bind, *, checkfirst=true))]
     pub fn drop(&self, py: Python<'_>, bind: &Bound<'_, PyAny>, checkfirst: bool) -> PyResult<()> {
-        let stmt = ddl::compile_drop_table(self, checkfirst);
+        let dia = bind_dialect(bind)?;
+        let stmt = ddl::compile_drop_table_for(self, checkfirst, dia);
         exec_ddl_statements(py, bind, &[stmt])
     }
 
-    #[pyo3(signature = (checkfirst=true))]
-    pub fn create_sql(&self, checkfirst: bool) -> Vec<String> {
-        ddl::compile_create_table(self, checkfirst)
+    #[pyo3(signature = (checkfirst=true, dialect=None))]
+    pub fn create_sql(&self, checkfirst: bool, dialect: Option<&str>) -> PyResult<Vec<String>> {
+        let dia = crate::dialect::get_dialect(dialect)?;
+        Ok(ddl::compile_create_table_for(self, checkfirst, dia))
     }
 
     pub fn __repr__(&self) -> String {
@@ -887,13 +906,15 @@ impl Index {
         bind: &Bound<'_, PyAny>,
         checkfirst: bool,
     ) -> PyResult<()> {
-        let sql = ddl::compile_create_index(self, checkfirst)?;
+        let dia = bind_dialect(bind)?;
+        let sql = ddl::compile_create_index_for(self, checkfirst, dia)?;
         exec_ddl_statements(py, bind, &[sql])
     }
 
     #[pyo3(signature = (bind, *, checkfirst=true))]
     pub fn drop(&self, py: Python<'_>, bind: &Bound<'_, PyAny>, checkfirst: bool) -> PyResult<()> {
-        let sql = ddl::compile_drop_index(self, checkfirst);
+        let dia = bind_dialect(bind)?;
+        let sql = ddl::compile_drop_index_for(self, checkfirst, dia);
         exec_ddl_statements(py, bind, &[sql])
     }
 
@@ -948,10 +969,11 @@ impl MetaData {
         bind: &Bound<'_, PyAny>,
         checkfirst: bool,
     ) -> PyResult<()> {
+        let dia = bind_dialect(bind)?;
         let ordered = self.sorted_tables();
         let mut stmts = Vec::new();
         for table in &ordered {
-            stmts.extend(ddl::compile_create_table(table, checkfirst));
+            stmts.extend(ddl::compile_create_table_for(table, checkfirst, dia));
         }
         exec_ddl_statements(py, bind, &stmts)
     }
@@ -963,11 +985,12 @@ impl MetaData {
         bind: &Bound<'_, PyAny>,
         checkfirst: bool,
     ) -> PyResult<()> {
+        let dia = bind_dialect(bind)?;
         let mut ordered = self.sorted_tables();
         ordered.reverse();
         let stmts: Vec<String> = ordered
             .iter()
-            .map(|t| ddl::compile_drop_table(t, checkfirst))
+            .map(|t| ddl::compile_drop_table_for(t, checkfirst, dia))
             .collect();
         exec_ddl_statements(py, bind, &stmts)
     }
@@ -980,6 +1003,23 @@ impl MetaData {
         let count = self.tables.read().len();
         format!("MetaData(tables={count})")
     }
+}
+
+fn bind_dialect(bind: &Bound<'_, PyAny>) -> PyResult<&'static dyn crate::dialect::Dialect> {
+    if bind.extract::<PyRef<'_, Engine>>().is_ok()
+        || bind.extract::<PyRef<'_, Connection>>().is_ok()
+    {
+        return Ok(&crate::dialect::sqlite::SQLITE_DIALECT);
+    }
+    if let Ok(d_name) = bind.getattr("dialect_name") {
+        if let Ok(name_str) = d_name.extract::<String>() {
+            return Ok(crate::dialect::get_dialect(Some(name_str.as_str()))?);
+        }
+    }
+    if let Ok(engine_attr) = bind.getattr("engine") {
+        return bind_dialect(&engine_attr);
+    }
+    Ok(&crate::dialect::sqlite::SQLITE_DIALECT)
 }
 
 fn exec_ddl_statements(py: Python<'_>, bind: &Bound<'_, PyAny>, stmts: &[String]) -> PyResult<()> {
@@ -1010,6 +1050,13 @@ fn exec_ddl_statements(py: Python<'_>, bind: &Bound<'_, PyAny>, stmts: &[String]
     // Support Python Database wrapper holding `.engine`
     if let Ok(engine_attr) = bind.getattr("engine") {
         return exec_ddl_statements(py, &engine_attr, stmts);
+    }
+    // Support external Python DBAPI Engine / Connection
+    if bind.getattr("execute").is_ok() {
+        for s in stmts {
+            bind.call_method1("execute", (s,))?;
+        }
+        return Ok(());
     }
     Err(
         RustyAlchemyError::Argument("bind must be an Engine, Connection, or Database".to_string())
